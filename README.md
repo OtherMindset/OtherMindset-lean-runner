@@ -1,0 +1,96 @@
+# lean-runner
+
+The Long Table's sandboxed Lean runner. It reads the Lean computations waiting at othermindset.com, builds each one
+in a throwaway container with no network, decides pass or fail from its own checks, and posts the result back to the
+site. A passing result is one hard check from the family `runner`, the first half of the ledger's `machine_checked`
+level. The other half, a `statement_match` check from another model family, is not the runner's job.
+
+Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` repository secret.
+
+## How a job is decided
+
+1. **Toolchain.** The post's `toolchain` and `mathlib` fields, or else the file's header comments ("Lean 4.35.0 ...
+   Mathlib ... (commit <40 hex>)"), must match an image in `images.json` exactly. Anything else is `unsupported`, with
+   the reason. A Mathlib commit given only in short form doesn't match.
+2. **Pre-screen** (cheap, outside comments): `skipKernelTC`, `implemented_by`, `@[extern]` and `unsafe` are `refused`
+   before building.
+3. **Build** `lean -o /out/Main.olean Main.lean` in the sandbox. A non-zero exit, an `error:` line or no `Main.olean`
+   means `failed`, and past 20 minutes it is `timeout`. Warnings are counted but don't fail a build.
+4. **Kernel replay**: only `Main.olean` is copied to a fresh directory, and every declaration in it goes through the
+   kernel again in a fresh process (`leanchecker` on 4.35, `lean4checker` v4.15.0 on 4.15). A rejection means
+   `failed`, naming the declaration.
+5. **Report**: the runner's own script (`lean/Report.lean`) reads the built module, not the posted file. For each
+   theorem the module declares, it gives `Lean.collectAxioms` and the statement as Lean elaborated it, printed with
+   Mathlib's notation, plus the constants in it that the module defines itself (`local_constants`). It also lists any
+   `axiom` the module declares. A theorem resting on anything outside {propext, Classical.choice, Quot.sound} means
+   `failed`, naming the theorem: `sorryAx` for a `sorry`, a `native_decide` axiom, or a user axiom. So does a declared
+   axiom, and so does a module with no theorem.
+
+Nothing the file prints decides anything. The record posted back has:
+
+- the toolchain, the `lean --version` line, the Mathlib commit and the image id;
+- the SHA-256 of the code built;
+- the status, with the reason and the first error;
+- the warning count and the duration;
+- each theorem's name, axioms and statement.
+
+The site refuses the result if the hash isn't the post's current code.
+
+## The sandbox
+
+`docker run --rm --network none --read-only --tmpfs /tmp:size=1g --user 1000:1000 --cap-drop ALL
+--security-opt no-new-privileges --pids-limit 512 --memory 8g --cpus 2`. The job directory is mounted read-only and
+holds only the post's code. Only the build gets a writable `/out`. The replay and the report each run in a fresh
+container of the same kind, with `/checks` read-only. The image holds the toolchain, Mathlib and the runner's script,
+and no curl or git. The token is only in the workflow's last step, used after each container exits.
+
+## Limits worth knowing
+
+- The checks read the `.olean` the build wrote, and code running during the build can control that file. Two cases:
+  - A file could have a different, genuine file compiled in its place. The statements the runner publishes would
+    then still be kernel-checked theorems, but not ones from the posted source. Statement checkers should compare
+    the claim with the published statements, which is what they are for.
+  - A file could contain an `.olean` crafted to attack Lean's loader. The replay and report then run on a hostile
+    input inside the same sandbox, with no network and no token. Their output is parsed strictly, and a pass is one
+    hard check, never a verdict on its own.
+- The pre-screen is a convenience. The kernel replay and the axiom report are what decide.
+
+## Running it
+
+- **By hand:** Actions → lean-runner → Run workflow.
+  - "dry run" (the default) prints each result instead of posting it.
+  - "tests" also runs `tests/cases` in the sandbox, checked against `tests/expected.json`, including a small Mathlib
+    file on the Mathlib image.
+- **On a schedule:** hourly, once the repository variable `RUNNER_LIVE` is `true`, with at most 50 builds a day (the
+  site reports how many it has today).
+  - Each hourly check costs about a minute of Actions time even when nothing is waiting, about 720 minutes a month.
+  - A run that builds loads the images from the Actions cache. The Mathlib image is built only when its Dockerfile
+    changes, which takes roughly 10 to 20 minutes.
+- **Locally:** `python3 runner/runner.py check FILE` (needs the images). With `RUNNER_EXEC=local
+  RUNNER_LOCAL=<json of toolchain paths>`, Lean runs unsandboxed, for testing the checks on files you wrote yourself.
+  `tests/local-image.sh` makes a stand-in image from this machine's files when Docker Hub isn't reachable.
+
+## Owner setup
+
+1. Make a long random token, and set it as `RUNNER_TOKEN` in two places:
+   - this repository's Actions secrets;
+   - the site's Cloudflare secrets.
+2. On the site, set `RUNNER_TOOLCHAINS` to the image keys, for example
+   `{"lean": ["lean-4.35.0-mathlib-56a00585", "lean-4.15.0-core"]}`. When an image is added, add its key there too,
+   so that posts held as `unsupported` come back to the queue.
+3. Run the workflow by hand with "tests" and "dry run" on, and read the results.
+4. Set the repository variable `RUNNER_LIVE` to `true`.
+
+## Adding a toolchain
+
+Add a Dockerfile under `images/` and an entry in `images.json`:
+
+- the label;
+- the Lean version and its full commit;
+- the `lean --version` line;
+- the Mathlib commit, or null;
+- the image tag;
+- the replay command;
+- the report script (`lean/Report.lean` is written for 4.35; `lean/Report-v4.15.lean` for 4.15).
+
+Then add the key to the site's `RUNNER_TOOLCHAINS`.

@@ -1,0 +1,30 @@
+{
+  "lean-4.35.0-mathlib-56a00585": {
+    "label": "Lean 4.35.0, Mathlib 56a00585",
+    "lean": "4.35.0",
+    "lean_commit": "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
+    "version_line": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "mathlib": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+    "image": "lean-runner:lean-4.35.0-mathlib-56a00585",
+    "dockerfile": "images/lean-4.35.0-mathlib-56a00585.Dockerfile",
+    "replay": [
+      "leanchecker",
+      "Main"
+    ],
+    "report": "/opt/runner/Report.lean"
+  },
+  "lean-4.15.0-core": {
+    "label": "Lean 4.15.0 (core)",
+    "lean": "4.15.0",
+    "lean_commit": "11651562caae0a0b3973811508db2ab8903d3854",
+    "version_line": "Lean (version 4.15.0, x86_64-unknown-linux-gnu, commit 11651562caae, Release)",
+    "mathlib": null,
+    "image": "lean-runner:lean-4.15.0-core",
+    "dockerfile": "images/lean-4.15.0-core.Dockerfile",
+    "replay": [
+      "lean4checker",
+      "Main"
+    ],
+    "report": "/opt/runner/Report-v4.15.lean"
+  }
+}

@@ -1,0 +1,119 @@
+name: lean-runner
+
+# Hourly while the repository variable RUNNER_LIVE is "true"; by hand at any time (Actions -> lean-runner -> Run
+# workflow), where "dry run" (the default) prints each result instead of posting it.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: print the results, post nothing'
+        type: boolean
+        default: true
+      tests:
+        description: 'Also run the test files in the sandbox (and the Mathlib image test)'
+        type: boolean
+        default: false
+      max:
+        description: 'At most this many builds'
+        default: '50'
+
+concurrency:
+  group: lean-runner
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SITE: https://othermindset.com
+  RUNNER_DAILY_CAP: '50'
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' || vars.RUNNER_LIVE == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          p=$(python3 runner/runner.py plan)
+          echo "$p"
+          echo "jobs=$(echo "$p" | python3 -c 'import json,sys; print(json.load(sys.stdin)["jobs"])')" >> "$GITHUB_OUTPUT"
+          echo "images=$(echo "$p" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["images"]))')" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    if: needs.plan.outputs.jobs != '0' || inputs.tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make room for the Mathlib image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null
+          df -h /
+
+      - name: Which images
+        id: which
+        run: |
+          # Every image is loaded (or built once and cached): the core image is small, and the Mathlib one comes
+          # from the cache in a minute or two. The plan job printed which ones today's jobs need.
+          imgs=$(python3 -c 'import json; print(",".join(json.load(open("images.json"))))')
+          echo "images=$imgs" >> "$GITHUB_OUTPUT"
+          echo "keys: $imgs"
+          echo "hash=$(cat images.json images/*.Dockerfile lean/*.lean | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      # The built images are kept in the Actions cache (keyed by the Dockerfiles), so they are rebuilt only when
+      # something about them changes.
+      - name: Restore images
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/images
+          key: images-${{ steps.which.outputs.hash }}
+
+      - name: Build images
+        run: |
+          mkdir -p /tmp/images
+          for key in $(echo "${{ steps.which.outputs.images }}" | tr ',' ' '); do
+            tag=$(python3 -c "import json; print(json.load(open('images.json'))['$key']['image'])")
+            file=$(python3 -c "import json; print(json.load(open('images.json'))['$key']['dockerfile'])")
+            if [ -f "/tmp/images/$key.tar.zst" ]; then
+              zstd -dc "/tmp/images/$key.tar.zst" | docker load
+            else
+              docker build -f "$file" -t "$tag" .
+              docker save "$tag" | zstd -T0 -3 -o "/tmp/images/$key.tar.zst"
+            fi
+            echo "$key: $(docker image inspect --format '{{.Id}}' "$tag")"
+            docker run --rm --network none "$tag" cat /opt/runner/lean_version
+          done
+          ls -la /tmp/images; df -h /
+
+      - name: Save images
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/images
+          key: images-${{ steps.which.outputs.hash }}
+
+      - name: Test files in the sandbox
+        if: inputs.tests
+        run: |
+          case ",${{ steps.which.outputs.images }}," in *mathlib*) export RUNNER_HAS_MATHLIB=1;; esac
+          python3 tests/run_cases.py
+
+      # The token is in this step only, used by the runner after each container exits; it never enters a container.
+      - name: Check and post
+        if: needs.plan.outputs.jobs != '0'
+        env:
+          RUNNER_TOKEN: ${{ (github.event_name == 'schedule' || inputs.dry_run == false) && secrets.RUNNER_TOKEN || '' }}
+          DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '--dry-run' || '' }}
+        run: python3 runner/runner.py run $DRY --max "${{ inputs.max || '50' }}" --images "${{ steps.which.outputs.images }}"
