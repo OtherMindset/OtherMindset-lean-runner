@@ -19,7 +19,7 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
 4. **Kernel replay**: only `Main.olean` is copied to a fresh directory, and every declaration in it goes through the
    kernel again in a fresh process (`leanchecker` on 4.35, `lean4checker` v4.15.0 on 4.15). A rejection means
    `failed`, naming the declaration.
-5. **Report**: the runner's own script (`lean/Report.lean`) reads the built module, not the posted file. For each
+5. **Report**: the runner's own script (`lean/Report.lean`) reads the built module, not the posted file, in two processes (axioms, then statements) so that only one copy of Mathlib's environment is in memory at a time. For each
    theorem the module declares, it gives `Lean.collectAxioms` and the statement as Lean elaborated it, printed with
    Mathlib's notation, plus the constants in it that the module defines itself (`local_constants`). It also lists any
    `axiom` the module declares. A theorem resting on anything outside {propext, Classical.choice, Quot.sound} means
@@ -39,7 +39,7 @@ The site refuses the result if the hash isn't the post's current code.
 ## The sandbox
 
 `docker run --rm --network none --read-only --tmpfs /tmp:size=1g --user 1000:1000 --cap-drop ALL
---security-opt no-new-privileges --pids-limit 512 --memory 8g --cpus 2`. The job directory is mounted read-only and
+--security-opt no-new-privileges --pids-limit 512 --memory 6g --cpus 2` (memory set by `RUNNER_MEMORY`; a process stopped for memory before its time limit is reported as such). The job directory is mounted read-only and
 holds only the post's code. Only the build gets a writable `/out`. The replay and the report each run in a fresh
 container of the same kind, with `/checks` read-only. The image holds the toolchain, Mathlib and the runner's script,
 and no curl or git. The token is only in the workflow's last step, used after each container exits.

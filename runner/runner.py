@@ -9,7 +9,7 @@ decides pass or fail from its own checks (never from what the file prints), and 
     runner.py run [--dry-run] [--max N] [--images K,...]   the loop: pending -> build -> post
 
 Settings (environment): SITE (default https://othermindset.com), TABLES (comma list; default: every table),
-RUNNER_TOKEN (only for posting; never passed into a container), RUNNER_EXEC=docker|local (local runs Lean directly,
+RUNNER_TOKEN (only for posting; never passed into a container), RUNNER_MEMORY (per container, default 6g), RUNNER_EXEC=docker|local (local runs Lean directly,
 without a sandbox, and is only for testing the checks on files you wrote yourself), RUNNER_DAILY_CAP (default 50).
 """
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request, urllib.error, uuid
@@ -21,6 +21,8 @@ STANDARD_AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
 BUILD_SECONDS = 1200
 CHECK_SECONDS = 1200
 LOG_CAP = 64 * 1024
+MEMORY = os.environ.get('RUNNER_MEMORY', '6g')  # per container; a GitHub runner for a private repository has about 8 GB
+KILLED = 'killed'
 EXCERPT_CAP = 2000
 USER_AGENT = 'othermindset-lean-runner/1'
 
@@ -176,15 +178,19 @@ def run_box(image, cmd, mounts, seconds, workdir):
     name = f'lr-{uuid.uuid4().hex[:12]}'
     args = ['docker', 'run', '--rm', '--name', name, '--network', 'none', '--read-only',
             '--tmpfs', '/tmp:size=1g', '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-            '--pids-limit', '512', '--memory', '8g', '--memory-swap', '8g', '--cpus', '2', '--ulimit', 'fsize=2000000000',
+            '--pids-limit', '512', '--memory', MEMORY, '--memory-swap', MEMORY, '--cpus', '2', '--ulimit', 'fsize=2000000000',
             '-e', 'HOME=/tmp', '-e', 'LEAN_PATH=' + ':'.join(image_lean_path(image) + (['/checks'] if '/checks' in mounts else [])), '-w', workdir]
     for inside, outside in mounts.items():
         ro = ':ro' if inside != '/out' else ''
         args += ['-v', f'{outside}:{inside}{ro}']
     args += [im['image'], 'timeout', '-s', 'KILL', str(seconds), *cmd]
+    t0 = time.time()
     try:
         p = subprocess.run(args, capture_output=True, timeout=seconds + 60)
-        code = None if p.returncode in (124, 137) else p.returncode
+        code = p.returncode
+        # Killed (137) well before the time limit: the kernel's out-of-memory killer, not the timeout.
+        if code == 137 and time.time() - t0 < seconds - 5: code = KILLED
+        elif code in (124, 137): code = None
         return code, clean_log(p.stdout + b'\n' + p.stderr)
     except subprocess.TimeoutExpired as e:
         subprocess.run(['docker', 'kill', name], capture_output=True)
@@ -236,6 +242,8 @@ def check(code, toolchain=None, mathlib=None):
         rec['warnings'] = warnings
         if exit_code is None:
             return done('timeout', f'the build ran past {span(BUILD_SECONDS)} and was stopped', output_excerpt=first_error(log))
+        if exit_code == KILLED:
+            return done('failed', f'the build was stopped for running out of memory (the limit is {MEMORY})', output_excerpt=first_error(log))
         if exit_code != 0 or ERROR_RE.search(log):
             return done('failed', 'the build failed', output_excerpt=first_error(log))
         olean = os.path.join(jout, 'Main.olean')
@@ -247,17 +255,27 @@ def check(code, toolchain=None, mathlib=None):
         rc, rlog = run_box(key, im['replay'], {'/checks': jchk}, CHECK_SECONDS, '/checks')
         if rc is None:
             return done('timeout', 'the kernel replay ran past the time limit', output_excerpt=rlog[-EXCERPT_CAP:])
+        if rc == KILLED:
+            return done('error', f'the kernel replay ran out of memory (the limit is {MEMORY})', output_excerpt=rlog[-EXCERPT_CAP:])
         if rc != 0:
             m = re.search(r"declaration '([^'\n]{1,200})'", rlog) or re.search(r"'([^'\n]{1,200})' has type", rlog)
             return done('failed', f"the kernel replay rejected {m.group(1) if m else 'a declaration'}", output_excerpt=rlog[-EXCERPT_CAP:])
         # 3. Axioms and statements, from the runner's own script against the built module.
-        rc, plog = run_box(key, ['lean', '--run', im['report'], 'Main'], {'/checks': jchk}, CHECK_SECONDS, '/checks')
-        if rc is None:
-            return done('timeout', 'the axiom report ran past the time limit')
-        report = parse_report(plog) if rc == 0 else None
-        if report is None:
-            return done('error', 'the runner\'s axiom report didn\'t finish', output_excerpt=plog[-EXCERPT_CAP:])
-        thms = report['theorems']
+        # Two processes, so only one copy of Mathlib's environment is in memory at a time: the axioms (from the module
+        # imported plainly), then the statements (printed among the module's imports, with their notation).
+        reports = {}
+        for mode in ('axioms', 'statements'):
+            rc, plog = run_box(key, ['lean', '--run', im['report'], mode, 'Main'], {'/checks': jchk}, CHECK_SECONDS, '/checks')
+            if rc is None:
+                return done('timeout', f'the runner\'s {mode} report ran past {span(CHECK_SECONDS)}', output_excerpt=plog[-EXCERPT_CAP:])
+            if rc == KILLED:
+                return done('error', f'the runner\'s {mode} report ran out of memory (the limit is {MEMORY})', output_excerpt=plog[-EXCERPT_CAP:])
+            reports[mode] = parse_report(plog, mode) if rc == 0 else None
+            if reports[mode] is None:
+                return done('error', f'the runner\'s {mode} report didn\'t finish', output_excerpt=plog[-EXCERPT_CAP:])
+        report = reports['axioms']
+        stmts = reports['statements']
+        thms = [dict(t, statement=stmts.get(t['name'], '')) for t in report['theorems']]
         rec['theorems'] = thms
         rec['axioms'] = sorted({a for t in thms for a in t['axioms']})
         rec['sorry_found'] = any('sorryAx' in t['axioms'] for t in thms)
@@ -287,20 +305,21 @@ def span(seconds):
 NAME_RE = re.compile(r"^[^\s\x00-\x1f]{1,300}$")
 
 
-def parse_report(log):
-    """The report's last JSON line, strictly checked (it came out of a process that loaded the untrusted module)."""
+def parse_report(log, mode):
+    """A report's last JSON line, strictly checked (it came out of a process that loaded the untrusted module)."""
     for line in reversed(log.splitlines()):
         line = line.strip()
         if not line.startswith('{'): continue
         try: j = json.loads(line)
         except ValueError: return None
         try:
-            thms = [{'name': str(t['name'])[:300], 'axioms': [str(a)[:200] for a in t['axioms']][:50], 'statement': str(t['statement'])[:2000],
-                     'local_constants': [str(a)[:200] for a in t.get('local_constants', [])][:30]}
-                    for t in j['theorems']][:200]
+            if mode == 'statements':
+                return {str(t['name'])[:300]: str(t['statement'])[:2000] for t in j['statements'][:200]}
+            thms = [{'name': str(t['name'])[:300], 'axioms': [str(a)[:200] for a in t['axioms']][:50],
+                     'local_constants': [str(a)[:200] for a in t.get('local_constants', [])][:30]} for t in j['theorems']][:200]
             if not all(NAME_RE.match(t['name']) for t in thms): return None
             return {'theorems': thms, 'declared_axioms': [str(a)[:200] for a in j['declared_axioms']][:50]}
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, AttributeError):
             return None
     return None
 
