@@ -353,7 +353,6 @@ def tables():
 
 def body_for(rec, post_id):
     b = {k: v for k, v in rec.items() if v is not None}
-    if 'output_excerpt' not in b and b.get('reason'): b['output_excerpt'] = b['reason']
     b['post_id'] = post_id
     if b.get('output_excerpt'): b['output_excerpt'] = b['output_excerpt'][:EXCERPT_CAP]
     return b
