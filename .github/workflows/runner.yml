@@ -57,52 +57,33 @@ jobs:
 
       - name: Make room for the Mathlib image
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
           sudo docker image prune -af > /dev/null
           df -h /
 
       - name: Which images
         id: which
         run: |
-          # Every image is loaded (or built once and cached): the core image is small, and the Mathlib one comes
-          # from the cache in a minute or two. The plan job printed which ones today's jobs need.
-          imgs=$(python3 -c 'import json; print(",".join(json.load(open("images.json"))))')
+          # The images today's jobs need (from the plan job), or every image when the tests run.
+          imgs="${{ needs.plan.outputs.images }}"
+          if [ "${{ inputs.tests }}" = "true" ]; then imgs=$(python3 -c 'import json; print(",".join(json.load(open("images.json"))))'); fi
           echo "images=$imgs" >> "$GITHUB_OUTPUT"
-          echo "keys: $imgs"
-          echo "hash=$(cat images.json images/*.Dockerfile lean/*.lean | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "images: ${imgs:-none}"
 
-      # The built images are kept in the Actions cache (keyed by the Dockerfiles), so they are rebuilt only when
-      # something about them changes.
-      - name: Restore images
-        id: cache
-        uses: actions/cache/restore@v4
-        with:
-          path: /tmp/images
-          key: images-${{ steps.which.outputs.hash }}
-
+      # Built fresh on each run that needs them (about 10 minutes for Mathlib, from its prebuilt cache). They are not
+      # kept between runs: saving the Mathlib image needs more disk than a runner has, and runs with work are rare.
       - name: Build images
         run: |
-          mkdir -p /tmp/images
+          set -euo pipefail
           for key in $(echo "${{ steps.which.outputs.images }}" | tr ',' ' '); do
             tag=$(python3 -c "import json; print(json.load(open('images.json'))['$key']['image'])")
             file=$(python3 -c "import json; print(json.load(open('images.json'))['$key']['dockerfile'])")
-            if [ -f "/tmp/images/$key.tar.zst" ]; then
-              zstd -dc "/tmp/images/$key.tar.zst" | docker load
-            else
-              docker build -f "$file" -t "$tag" .
-              docker save "$tag" | zstd -T0 -3 -o "/tmp/images/$key.tar.zst"
-            fi
-            echo "$key: $(docker image inspect --format '{{.Id}}' "$tag")"
+            docker build -f "$file" -t "$tag" .
+            echo "$key: $(docker image inspect --format '{{.Id}}' "$tag"), $(docker image inspect --format '{{.Size}}' "$tag") bytes"
             docker run --rm --network none "$tag" cat /opt/runner/lean_version
           done
-          ls -la /tmp/images; df -h /
-
-      - name: Save images
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: /tmp/images
-          key: images-${{ steps.which.outputs.hash }}
+          docker builder prune -af > /dev/null
+          df -h /
 
       - name: Test files in the sandbox
         if: inputs.tests

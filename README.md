@@ -64,8 +64,9 @@ and no curl or git. The token is only in the workflow's last step, used after ea
 - **On a schedule:** hourly, once the repository variable `RUNNER_LIVE` is `true`, with at most 50 builds a day (the
   site reports how many it has today).
   - Each hourly check costs about a minute of Actions time even when nothing is waiting, about 720 minutes a month.
-  - A run that builds loads the images from the Actions cache. The Mathlib image is built only when its Dockerfile
-    changes, which takes roughly 10 to 20 minutes.
+  - A run with work builds the images it needs fresh: roughly 10 minutes for the Mathlib image (from Mathlib's
+    prebuilt cache) and 1 for the core one. They aren't kept between runs, because saving the Mathlib image needs
+    more disk than a runner has.
 - **Locally:** `python3 runner/runner.py check FILE` (needs the images). With `RUNNER_EXEC=local
   RUNNER_LOCAL=<json of toolchain paths>`, Lean runs unsandboxed, for testing the checks on files you wrote yourself.
   `tests/local-image.sh` makes a stand-in image from this machine's files when Docker Hub isn't reachable.
