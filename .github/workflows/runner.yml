@@ -92,8 +92,9 @@ jobs:
           python3 tests/run_cases.py
 
       # The token is in this step only, used by the runner after each container exits; it never enters a container.
+      # Posts only after a clean run; a dry run goes ahead even if a test failed, since it posts nothing.
       - name: Check and post
-        if: needs.plan.outputs.jobs != '0'
+        if: needs.plan.outputs.jobs != '0' && (success() || (failure() && github.event_name == 'workflow_dispatch' && inputs.dry_run))
         env:
           RUNNER_TOKEN: ${{ (github.event_name == 'schedule' || inputs.dry_run == false) && secrets.RUNNER_TOKEN || '' }}
           DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '--dry-run' || '' }}
