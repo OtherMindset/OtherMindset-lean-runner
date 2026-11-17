@@ -72,7 +72,7 @@ and no curl or git. The token is only in the workflow's last step, used after ea
   - "dry run" (the default) prints each result instead of posting it.
   - "tests" also runs `tests/cases` in the sandbox, checked against `tests/expected.json`, including a small Mathlib
     file on the Mathlib image.
-- **On a schedule:** hourly, once the repository variable `RUNNER_LIVE` is `true`, with at most 100 builds a day (the
+- **On a schedule:** hourly, once the repository variable `RUNNER_LIVE` is `true`, with at most 200 builds a day (the
   site reports how many it has today).
   - Each hourly check costs about a minute of Actions time even when nothing is waiting, about 720 minutes a month.
   - A run with work builds the images it needs fresh: roughly 10 minutes for the Mathlib image (from Mathlib's
