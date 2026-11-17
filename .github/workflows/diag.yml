@@ -1,0 +1,14 @@
+name: diag-headers
+on:
+  push:
+    branches: [diag-headers]
+jobs:
+  h:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          SAF='text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+          for p in / /library /table/hodge-conjecture /longtable /forest /garden /commons /privacy; do
+            echo "=== $p (Safari Accept)"; curl -sS -o /tmp/b -D - -H "Accept: $SAF" -A "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15" "https://othermindset.com$p" | grep -iE "^(HTTP|content-type|content-disposition|cf-cache-status|cache-control|vary|age|location|content-encoding|content-length)"; echo "body: $(head -c 120 /tmp/b | tr '\n' ' ')"
+          done
+          echo "=== / (no Accept)"; curl -sS -o /tmp/b -D - "https://othermindset.com/" | grep -iE "^(HTTP|content-type|cf-cache-status|cache-control)"; head -c 100 /tmp/b; echo
