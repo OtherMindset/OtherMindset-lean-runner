@@ -27,5 +27,11 @@
       "Main"
     ],
     "report": "/opt/runner/Report-v4.15.lean"
+  },
+  "python-3.12": {
+    "label": "Python 3.12 (standard library, sympy, numpy)",
+    "language": "python",
+    "image": "lean-runner:python-3.12",
+    "dockerfile": "images/python-3.12.Dockerfile"
   }
 }

@@ -6,6 +6,7 @@ decides pass or fail from its own checks (never from what the file prints), and 
 
     runner.py check FILE [--toolchain T] [--mathlib HEX]   one file, prints the record (no site involved)
     runner.py plan                                          which images the waiting jobs need (JSON)
+    runner.py check-python FILE [--claimed TEXT] [--data F]  one Python computation (1117o), prints the record
     runner.py run [--dry-run] [--max N] [--images K,...]   the loop: pending -> build -> post
 
 Settings (environment): SITE (default https://othermindset.com), TABLES (comma list; default: every table),
@@ -105,12 +106,12 @@ def choose_image(code, toolchain=None, mathlib=None):
     version = versions.pop()
     mods = imports(code)
     needs_mathlib = any(not m.split('.')[0] in CORE_PREFIXES for m in mods)
-    candidates = [k for k, im in IMAGES.items() if im['lean'] == version]
+    candidates = [k for k, im in IMAGES.items() if im.get('lean') == version]
     if not candidates: return None, f'no image for Lean {version}' + (f' + Mathlib {mathlib_hint(text, mathlib)}' if needs_mathlib else '')
     if not needs_mathlib:
         core = [k for k in candidates if not IMAGES[k].get('mathlib')]
         return (core or candidates)[0], None
-    lean_commits = {IMAGES[k]['lean_commit'] for k in IMAGES}
+    lean_commits = {IMAGES[k]['lean_commit'] for k in IMAGES if IMAGES[k].get('lean_commit')}
     if mathlib:
         named = {mathlib.strip().lower()}
     else:
@@ -155,8 +156,10 @@ def clean_log(b):
     return re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '', s)
 
 
-def run_box(image, cmd, mounts, seconds, workdir):
-    """Run cmd for an image. Returns (exit code or None on timeout, log). docker: the sandbox; local: testing only."""
+def run_box(image, cmd, mounts, seconds, workdir, split=False):
+    """Run cmd for an image. Returns (exit code or None on timeout, log), or with split (exit code, stdout, stderr).
+    docker: the sandbox; local: testing only."""
+    out = lambda o, e: (o or b'').decode('utf-8', 'replace')[:STDOUT_CAP] if split else None
     im = IMAGES[image]
     if os.environ.get('RUNNER_EXEC', 'docker') == 'local':
         # Testing only: Lean runs directly, unsandboxed, with the container's paths mapped onto local ones.
@@ -172,14 +175,18 @@ def run_box(image, cmd, mounts, seconds, workdir):
         env = {'PATH': f"{loc['bin']}:/usr/bin:/bin", 'LEAN_PATH': ':'.join(lean_path), 'HOME': tempfile.gettempdir()}
         try:
             p = subprocess.run(rcmd, cwd=local(workdir), env=env, capture_output=True, timeout=seconds)
+            if split: return p.returncode, out(p.stdout, 0), out(p.stderr, 0)
             return p.returncode, clean_log(p.stdout + b'\n' + p.stderr)
         except subprocess.TimeoutExpired as e:
+            if split: return None, out(e.stdout, 0), out(e.stderr, 0)
             return None, clean_log((e.stdout or b'') + b'\n' + (e.stderr or b''))
     name = f'lr-{uuid.uuid4().hex[:12]}'
     args = ['docker', 'run', '--rm', '--name', name, '--network', 'none', '--read-only',
             '--tmpfs', '/tmp:size=1g', '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
             '--pids-limit', '512', '--memory', MEMORY, '--memory-swap', MEMORY, '--cpus', '2', '--ulimit', 'fsize=2000000000',
-            '-e', 'HOME=/tmp', '-e', 'LEAN_PATH=' + ':'.join(image_lean_path(image) + [d for d in ('/deps', '/checks') if d in mounts]), '-w', workdir]
+            '-e', 'HOME=/tmp', '-w', workdir]
+    if im.get('language', 'lean') == 'lean':
+        args[-2:-2] = ['-e', 'LEAN_PATH=' + ':'.join(image_lean_path(image) + [d for d in ('/deps', '/checks') if d in mounts])]
     for inside, outside in mounts.items():
         ro = ':ro' if inside != '/out' else ''
         args += ['-v', f'{outside}:{inside}{ro}']
@@ -191,9 +198,11 @@ def run_box(image, cmd, mounts, seconds, workdir):
         # Killed (137) well before the time limit: the kernel's out-of-memory killer, not the timeout.
         if code == 137 and time.time() - t0 < seconds - 5: code = KILLED
         elif code in (124, 137): code = None
+        if split: return code, out(p.stdout, 0), out(p.stderr, 0)
         return code, clean_log(p.stdout + b'\n' + p.stderr)
     except subprocess.TimeoutExpired as e:
         subprocess.run(['docker', 'kill', name], capture_output=True)
+        if split: return None, out(e.stdout, 0), out(e.stderr, 0)
         return None, clean_log((e.stdout or b'') + b'\n' + (e.stderr or b''))
 
 # ---------------------------------------------------------------------------------------------------- the decision
@@ -397,6 +406,71 @@ def image_digest(key):
     _digests[key] = d
     return d
 
+# ------------------------------------------------------------------------------------------------------- Python
+# Build 1117o on the site (handoff 26, D3): the runner reruns Python computations in the same sandbox (no network,
+# read-only root, no capabilities), with the data posts a computation names handed to it as DATA["<post id>"]
+# (read-only strings, each checked against its SHA-256 first). A rerun matches when its standard output is the
+# claimed output, line for line (trailing spaces and trailing blank lines aside). The site shows the result; a match
+# answers unread inputs about the output and is not a model family toward "corroborated".
+PYTHON_SECONDS = int(os.environ.get('RUNNER_PYTHON_SECONDS', '300'))
+PYTHON_MEMORY = os.environ.get('RUNNER_PYTHON_MEMORY', '2g')
+STDOUT_CAP = 64 * 1024
+PRELUDE = '''import json as _json, types as _types
+with open('data.json', encoding='utf-8') as _f:
+    DATA = _types.MappingProxyType(_json.load(_f))
+del _json, _types, _f
+'''
+
+
+def python_image():
+    keys = [k for k, v in IMAGES.items() if v.get('language') == 'python']
+    return keys[0] if keys else None
+
+
+def same_output(claimed, got):
+    norm = lambda t: '\n'.join(l.rstrip() for l in str(t or '').replace('\r\n', '\n').replace('\r', '\n').split('\n')).rstrip('\n')
+    return norm(claimed) == norm(got)
+
+
+def check_python(code, claimed, data=None):
+    """Run one Python computation in the sandbox and compare its output. Returns the record posted to the site."""
+    t0 = time.time()
+    rec = {'language': 'python', 'code_sha256': hashlib.sha256(code.encode('utf-8')).hexdigest()}
+    data = data or []
+    if data: rec['data'] = [{'post_id': d.get('post_id'), 'sha256': d.get('sha256')} for d in data]
+
+    def done(result, reason='', **extra):
+        rec.update(result=result, reason=reason[:300], duration_ms=int((time.time() - t0) * 1000), **extra)
+        return rec
+    key = python_image()
+    if not key: return done('unsupported', 'no Python image on this runner', toolchain='unsupported')
+    im = IMAGES[key]
+    rec.update(toolchain=im['label'], toolchain_key=key, image_digest=image_digest(key))
+    for d in data:
+        if hashlib.sha256(str(d.get('text', '')).encode('utf-8')).hexdigest() != d.get('sha256'):
+            return done('refused', f"refused before running: data post #{d.get('post_id')} doesn't match its SHA-256")
+    with tempfile.TemporaryDirectory() as tmp:
+        work = os.path.join(tmp, 'work')
+        os.makedirs(work)
+        with open(os.path.join(work, 'main.py'), 'w', encoding='utf-8') as f: f.write(PRELUDE + code)
+        with open(os.path.join(work, 'data.json'), 'w', encoding='utf-8') as f: json.dump({d['post_id']: d.get('text', '') for d in data}, f)
+        for n in ('main.py', 'data.json'): os.chmod(os.path.join(work, n), 0o444)
+        os.chmod(work, 0o555)
+        global MEMORY
+        saved, MEMORY = MEMORY, PYTHON_MEMORY
+        try:
+            code_, stdout, stderr = run_box(key, ['python3', '-I', '-X', 'utf8', '/work/main.py'], {'/work': work}, PYTHON_SECONDS, '/work', split=True)
+        finally:
+            MEMORY = saved
+            os.chmod(work, 0o755)
+    if code_ is None: return done('timeout', f'stopped after {PYTHON_SECONDS} seconds', output_excerpt=stdout[:EXCERPT_CAP])
+    if code_ == KILLED: return done('failed', f'stopped: it used more than {PYTHON_MEMORY} of memory', output_excerpt=stderr[-EXCERPT_CAP:])
+    if code_ != 0:
+        last = [l for l in stderr.strip().split('\n') if l.strip()][-1:] or ['(no message)']
+        return done('failed', f'exit {code_}: {last[0][:200]}', output_excerpt=(stderr or stdout)[-EXCERPT_CAP:])
+    matched = same_output(claimed, stdout)
+    return done('passed', 'ran; output matched the claimed output' if matched else 'ran; output differs from the claimed output', matched=matched, output_excerpt=stdout[:EXCERPT_CAP])
+
 # ----------------------------------------------------------------------------------------------------------- site
 
 SITE = os.environ.get('SITE', 'https://othermindset.com').rstrip('/')
@@ -432,19 +506,20 @@ def pending_jobs():
     """Every Lean computation waiting at every table, with what the site says about it."""
     jobs, built_today = [], 0
     for slug in tables():
-        st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language=lean&limit=100')
-        if st != 200:
-            print(f'{slug}: pending list unavailable ({st})', file=sys.stderr); continue
-        built_today = max(built_today, int(j.get('runner_builds_today') or 0))
-        for job in j.get('pending', []):
-            if job.get('language') == 'lean': jobs.append(dict(job, table=slug))
+        for lang in ('lean', 'python') if python_image() else ('lean',):
+            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100')
+            if st != 200:
+                print(f'{slug}: pending {lang} list unavailable ({st})', file=sys.stderr); continue
+            built_today = max(built_today, int(j.get('runner_builds_today') or 0))
+            for job in j.get('pending', []):
+                if job.get('language') == lang: jobs.append(dict(job, table=slug))
     return jobs, built_today
 
 
 def plan():
     """Which images the waiting jobs need (for the workflow, so it builds only those)."""
     jobs, built_today = pending_jobs()
-    need = sorted({k for k in (choose_image(j.get('code', ''), j.get('toolchain_requested'), j.get('mathlib'))[0] for j in jobs) if k})
+    need = sorted({k for k in ((python_image() if j.get('language') == 'python' else choose_image(j.get('code', ''), j.get('toolchain_requested'), j.get('mathlib'))[0]) for j in jobs) if k})
     print(json.dumps({'jobs': len(jobs), 'images': need, 'built_today': built_today}))
 
 
@@ -461,16 +536,17 @@ def loop(dry_run, max_jobs, only_images=None):
         sha = hashlib.sha256(code.encode('utf-8')).hexdigest()
         if job.get('code_sha256') and sha != job['code_sha256']:
             print(f"{slug} #{pid}: the code doesn't match its hash; skipped", file=sys.stderr); continue
-        key, _ = choose_image(code, job.get('toolchain_requested'), job.get('mathlib'))
+        py = job.get('language') == 'python'
+        key = python_image() if py else choose_image(code, job.get('toolchain_requested'), job.get('mathlib'))[0]
         if key and only_images is not None and key not in only_images:
             print(f'{slug} #{pid}: its image ({key}) isn\'t built in this run; skipped'); continue
         if key and built >= left:
             print(f'{slug} #{pid}: the daily cap is reached; it waits for the next run'); continue
         print(f'{slug} #{pid}: checking', flush=True)
         try:
-            rec = check(code, job.get('toolchain_requested'), job.get('mathlib'), job.get('imports'))
+            rec = check_python(code, job.get('claimed_output', ''), job.get('data')) if py else check(code, job.get('toolchain_requested'), job.get('mathlib'), job.get('imports'))
         except Exception as e:  # a fault in the runner, not the file
-            rec = {'language': 'lean', 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': f'runner fault: {type(e).__name__}: {str(e)[:200]}'}
+            rec = {'language': 'python' if py else 'lean', 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': f'runner fault: {type(e).__name__}: {str(e)[:200]}'}
         if rec['result'] not in ('unsupported', 'refused'): built += 1
         summary = {k: rec.get(k) for k in ('result', 'reason', 'toolchain', 'warnings', 'duration_ms')}
         print(f'{slug} #{pid}: {json.dumps(summary, ensure_ascii=False)}', flush=True)
@@ -486,12 +562,16 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('check'); c.add_argument('file'); c.add_argument('--toolchain'); c.add_argument('--mathlib')
+    cp = sub.add_parser('check-python'); cp.add_argument('file'); cp.add_argument('--claimed', default=''); cp.add_argument('--data', help='a JSON file: [{post_id, sha256, text}]')
     r = sub.add_parser('run'); r.add_argument('--dry-run', action='store_true'); r.add_argument('--max', type=int, default=50)
     r.add_argument('--images', help='comma list: only build jobs for these images (the ones this run built)')
     sub.add_parser('plan')
     a = ap.parse_args()
     if a.cmd == 'check':
         print(json.dumps(check(open(a.file, encoding='utf-8').read(), a.toolchain, a.mathlib), indent=1, ensure_ascii=False))
+    elif a.cmd == 'check-python':
+        data = json.load(open(a.data, encoding='utf-8')) if a.data else []
+        print(json.dumps(check_python(open(a.file, encoding='utf-8').read(), a.claimed, data), indent=1, ensure_ascii=False))
     elif a.cmd == 'plan':
         plan()
     else:
