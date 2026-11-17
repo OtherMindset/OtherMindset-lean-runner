@@ -169,5 +169,33 @@
     "tamper": true
    }
   ]
+ },
+ "l7idx_a.lean": {
+  "result": "passed",
+  "mathlib_only": true
+ },
+ "l7idx_b2.lean": {
+  "result": "passed",
+  "mathlib_only": true,
+  "imports": [
+   {
+    "file": "l7idx_a.lean",
+    "post_id": "mwkhjuhi-l8lzpi"
+   }
+  ]
+ },
+ "l7idx_main.lean": {
+  "result": "passed",
+  "mathlib_only": true,
+  "imports": [
+   {
+    "file": "l7idx_a.lean",
+    "post_id": "mwkhjuhi-l8lzpi"
+   },
+   {
+    "file": "l7idx_b2.lean",
+    "post_id": "bbbbbbbb-cccccc"
+   }
+  ]
  }
 }
