@@ -226,7 +226,8 @@ def build_imports(key, imports, jdeps, done):
         if not MODULE_RE.match(mod): return done('refused', f'an import names an unexpected module ({mod[:60]})')
         if hashlib.sha256(code.encode('utf-8')).hexdigest() != imp.get('code_sha256'):
             return done('refused', f"the import #{imp.get('post_id')} isn't the code its hash names")
-        ikey, why = choose_image(code)
+        # The import's own post names its toolchain and Mathlib when its file's header doesn't (site build 1117h).
+        ikey, why = choose_image(code, imp.get('toolchain_requested'), imp.get('mathlib'))
         if ikey != key: return done('unsupported', f"the import #{imp.get('post_id')} needs {ikey or why}, not this file's toolchain")
         screened = prescreen(code)
         if screened: return done('refused', f"the import #{imp.get('post_id')} is {screened}")

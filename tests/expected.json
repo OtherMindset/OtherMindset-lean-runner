@@ -172,7 +172,9 @@
  },
  "l7idx_a.lean": {
   "result": "passed",
-  "mathlib_only": true
+  "mathlib_only": true,
+  "post_toolchain": "leanprover/lean4:v4.35.0",
+  "post_mathlib": "56a005855ea17e0b0958f73ec801ae140b0a1679"
  },
  "l7idx_b2.lean": {
   "result": "passed",
@@ -180,7 +182,9 @@
   "imports": [
    {
     "file": "l7idx_a.lean",
-    "post_id": "mwkhjuhi-l8lzpi"
+    "post_id": "mwkhjuhi-l8lzpi",
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "mathlib": "56a005855ea17e0b0958f73ec801ae140b0a1679"
    }
   ]
  },
@@ -190,11 +194,27 @@
   "imports": [
    {
     "file": "l7idx_a.lean",
-    "post_id": "mwkhjuhi-l8lzpi"
+    "post_id": "mwkhjuhi-l8lzpi",
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "mathlib": "56a005855ea17e0b0958f73ec801ae140b0a1679"
    },
    {
     "file": "l7idx_b2.lean",
     "post_id": "bbbbbbbb-cccccc"
+   }
+  ]
+ },
+ "l7idx_b2.lean@import-without-toolchain": {
+  "file": "l7idx_b2.lean",
+  "result": "unsupported",
+  "reason_has": [
+   "the import #mwkhjuhi-l8lzpi"
+  ],
+  "mathlib_only": true,
+  "imports": [
+   {
+    "file": "l7idx_a.lean",
+    "post_id": "mwkhjuhi-l8lzpi"
    }
   ]
  }
