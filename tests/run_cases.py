@@ -19,7 +19,13 @@ for name, want in expected.items():
     elif want.get('toolchain'):
         code = f"-- Lean {want['toolchain']}\n" + code.split('\n', 1)[1]
     runner.BUILD_SECONDS = want.get('build_seconds', 1200)
-    rec = runner.check(code)
+    imports = []
+    for imp in want.get('imports', []):
+        icode = open(os.path.join(HERE, 'cases', imp['file'])).read()
+        sha = runner.hashlib.sha256(icode.encode('utf-8')).hexdigest()
+        if imp.get('tamper'): icode += '\n-- changed after it was built\n'
+        imports.append({'post_id': imp['post_id'], 'module': 'LongTable.P_' + imp['post_id'].replace('-', '_'), 'code': icode, 'code_sha256': sha})
+    rec = runner.check(code, imports=imports)
     ok = rec['result'] == want['result'] and all(s in (rec.get('reason', '') + ' ' + rec.get('output_excerpt', '')) for s in want.get('reason_has', []))
     fails += not ok
     print(f"{'ok   ' if ok else 'FAIL '} {name}: {rec['result']} - {rec.get('reason', '')}")

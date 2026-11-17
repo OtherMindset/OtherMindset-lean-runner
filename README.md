@@ -26,6 +26,17 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
    `failed`, naming the theorem: `sorryAx` for a `sorry`, a `native_decide` axiom, or a user axiom. So does a declared
    axiom, and so does a module with no theorem.
 
+**Imports** (the site's build 1117b). A post may import earlier posts the runner built (`"imports"` on the site). The
+pending list then carries each import's code and the SHA-256 of the code the runner passed, in build order. The runner
+checks each hash, pre-screens each import like any file, and builds each as the module `LongTable.P_<id>` (dashes as
+underscores) in its own container, with the imports before it mounted read-only at `/deps`. The file's own build sees
+them read-only too, so nothing it runs can change them. The kernel replay then covers the file and every import. The
+report uses `lean/ReportImports.lean`: the same two modes, plus each theorem's `imported_constants` (constants in its
+statement defined by an import, with the module), and statements printed with the imports' own imports in place of
+the `LongTable` modules, so an imported post's notation or delaborators can't change what is printed. Only images
+with `report_imports` in `images.json` (4.35 with Mathlib) take files with imports; on others they are `unsupported`.
+The record names the code it built for each import, and the site refuses it if that isn't their code now.
+
 Nothing the file prints decides anything. The record posted back has:
 
 - the toolchain, the `lean --version` line, the Mathlib commit and the image id;

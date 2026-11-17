@@ -11,7 +11,8 @@
       "leanchecker",
       "Main"
     ],
-    "report": "/opt/runner/Report.lean"
+    "report": "/opt/runner/Report.lean",
+    "report_imports": "/opt/runner/ReportImports.lean"
   },
   "lean-4.15.0-core": {
     "label": "Lean 4.15.0 (core)",

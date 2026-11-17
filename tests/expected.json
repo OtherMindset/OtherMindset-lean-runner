@@ -145,5 +145,29 @@
   "reason_has": [
    "doesn't say which Lean version"
   ]
+ },
+ "imports_main.lean": {
+  "result": "passed",
+  "mathlib_only": true,
+  "imports": [
+   {
+    "file": "imports_a.lean",
+    "post_id": "aaaaaaaa-bbbbbb"
+   }
+  ]
+ },
+ "imports_main.lean@tampered": {
+  "file": "imports_main.lean",
+  "result": "refused",
+  "reason_has": [
+   "isn't the code its hash names"
+  ],
+  "imports": [
+   {
+    "file": "imports_a.lean",
+    "post_id": "aaaaaaaa-bbbbbb",
+    "tamper": true
+   }
+  ]
  }
 }

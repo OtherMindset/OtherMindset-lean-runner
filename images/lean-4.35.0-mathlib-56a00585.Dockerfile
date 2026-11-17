@@ -21,6 +21,7 @@ RUN git clone -q --filter=blob:none https://github.com/leanprover-community/math
  && rm -rf /root/.cache /opt/mathlib/.git /opt/mathlib/.lake/packages/*/.git \
  && chmod -R a+rX,a-w /opt/mathlib
 COPY lean/Report.lean /opt/runner/Report.lean
+COPY lean/ReportImports.lean /opt/runner/ReportImports.lean
 RUN lean --version | tee /opt/runner/lean_version && test -x /opt/lean/bin/leanchecker \
  && apt-get purge -y curl git && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* \
  && chmod -R a+rX,a-w /opt/runner \

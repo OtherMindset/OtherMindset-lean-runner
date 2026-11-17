@@ -88,7 +88,7 @@ def imports(code):
 LEAN_VERSION_RE = re.compile(r'(?:\bLean\s*(?:\(version\s*|v(?=4)|4\s+(?=v?4\.))?|lean4:v?)v?(4\.\d+\.\d+(?:-rc\d+)?)\b', re.I)
 HEX40_RE = re.compile(r'\b[0-9a-f]{40}\b')
 SHORT_MATHLIB_RE = re.compile(r'mathlib[^\n]{0,60}?\b(?:rev|commit)\s*([0-9a-f]{6,39})\b', re.I)
-CORE_PREFIXES = ('Init', 'Std', 'Lean')
+CORE_PREFIXES = ('Init', 'Std', 'Lean', 'LongTable')  # LongTable.P_<id>: an imported post (P4), on the importing file's own toolchain
 
 
 def choose_image(code, toolchain=None, mathlib=None):
@@ -168,7 +168,7 @@ def run_box(image, cmd, mounts, seconds, workdir):
             return arg
         rcmd = [local(c) for c in cmd]
         rcmd[0] = loc.get('tools', {}).get(rcmd[0]) or os.path.join(loc['bin'], rcmd[0])
-        lean_path = loc['lean_path'] + ([mounts['/checks']] if '/checks' in mounts else [])
+        lean_path = loc['lean_path'] + [mounts[d] for d in ('/deps', '/checks') if d in mounts]
         env = {'PATH': f"{loc['bin']}:/usr/bin:/bin", 'LEAN_PATH': ':'.join(lean_path), 'HOME': tempfile.gettempdir()}
         try:
             p = subprocess.run(rcmd, cwd=local(workdir), env=env, capture_output=True, timeout=seconds)
@@ -179,7 +179,7 @@ def run_box(image, cmd, mounts, seconds, workdir):
     args = ['docker', 'run', '--rm', '--name', name, '--network', 'none', '--read-only',
             '--tmpfs', '/tmp:size=1g', '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
             '--pids-limit', '512', '--memory', MEMORY, '--memory-swap', MEMORY, '--cpus', '2', '--ulimit', 'fsize=2000000000',
-            '-e', 'HOME=/tmp', '-e', 'LEAN_PATH=' + ':'.join(image_lean_path(image) + (['/checks'] if '/checks' in mounts else [])), '-w', workdir]
+            '-e', 'HOME=/tmp', '-e', 'LEAN_PATH=' + ':'.join(image_lean_path(image) + [d for d in ('/deps', '/checks') if d in mounts]), '-w', workdir]
     for inside, outside in mounts.items():
         ro = ':ro' if inside != '/out' else ''
         args += ['-v', f'{outside}:{inside}{ro}']
@@ -212,10 +212,48 @@ def first_error(log):
     return '\n'.join(lines[-6:])[:EXCERPT_CAP]
 
 
-def check(code, toolchain=None, mathlib=None):
+MODULE_RE = re.compile(r'^LongTable\.P_[a-z0-9_]{6,40}$')
+
+
+def build_imports(key, imports, jdeps, done):
+    """Imports (P4): earlier posts the runner built, each built here as its module (LongTable.P_<id>) before the file.
+    Each is checked against the code hash the site says the runner passed, pre-screened like any file, and built in
+    its own container with only the imports before it, read-only; its .olean then joins them. Returns None or a
+    result record (via done) saying why the job stops."""
+    os.makedirs(os.path.join(jdeps, 'LongTable'), exist_ok=True)
+    for imp in imports:
+        mod, code = imp.get('module', ''), imp.get('code', '')
+        if not MODULE_RE.match(mod): return done('refused', f'an import names an unexpected module ({mod[:60]})')
+        if hashlib.sha256(code.encode('utf-8')).hexdigest() != imp.get('code_sha256'):
+            return done('refused', f"the import #{imp.get('post_id')} isn't the code its hash names")
+        ikey, why = choose_image(code)
+        if ikey != key: return done('unsupported', f"the import #{imp.get('post_id')} needs {ikey or why}, not this file's toolchain")
+        screened = prescreen(code)
+        if screened: return done('refused', f"the import #{imp.get('post_id')} is {screened}")
+        work = tempfile.mkdtemp(prefix='lrimp-')
+        try:
+            iin, iout = os.path.join(work, 'in'), os.path.join(work, 'out')
+            os.makedirs(os.path.join(iin, 'LongTable')); os.makedirs(iout); os.chmod(iout, 0o777)
+            short = mod.split('.', 1)[1]
+            with open(os.path.join(iin, 'LongTable', f'{short}.lean'), 'w', encoding='utf-8') as f: f.write(code)
+            rc, log = run_box(key, ['lean', '-o', f'/out/{short}.olean', f'LongTable/{short}.lean'], {'/job': iin, '/out': iout, '/deps': jdeps}, BUILD_SECONDS, '/job')
+            if rc is None or rc == KILLED or rc != 0 or ERROR_RE.search(log):
+                return done('failed', f"the import #{imp.get('post_id')} didn't build here", output_excerpt=first_error(log))
+            built = os.path.join(iout, f'{short}.olean')
+            if not os.path.isfile(built) or os.path.islink(built):
+                return done('failed', f"the import #{imp.get('post_id')} wrote no module", output_excerpt=first_error(log))
+            shutil.copyfile(built, os.path.join(jdeps, 'LongTable', f'{short}.olean'))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    return None
+
+
+def check(code, toolchain=None, mathlib=None, imports=None):
     """Build and judge one Lean file. Returns the record posted to the site (without its post id)."""
     t0 = time.time()
     rec = {'language': 'lean', 'code_sha256': hashlib.sha256(code.encode('utf-8')).hexdigest()}
+    imports = imports or []
+    if imports: rec['imports'] = [{'post_id': i.get('post_id'), 'code_sha256': i.get('code_sha256')} for i in imports]
 
     def done(result, reason='', **extra):
         rec.update(result=result, reason=reason[:300], duration_ms=int((time.time() - t0) * 1000), **extra)
@@ -230,14 +268,21 @@ def check(code, toolchain=None, mathlib=None):
     screened = prescreen(code)
     if screened:
         return done('refused', screened, output_excerpt=screened)
+    if imports and not im.get('report_imports'):
+        return done('unsupported', f"imports aren't supported on {im['label']} yet")
     work = tempfile.mkdtemp(prefix='lrjob-')
     try:
-        jin, jout, jchk = (os.path.join(work, d) for d in ('in', 'out', 'checks'))
-        for d in (jin, jout, jchk): os.makedirs(d)
+        jin, jout, jchk, jdeps = (os.path.join(work, d) for d in ('in', 'out', 'checks', 'deps'))
+        for d in (jin, jout, jchk, jdeps): os.makedirs(d)
         with open(os.path.join(jin, 'Main.lean'), 'w', encoding='utf-8') as f: f.write(code)
         os.chmod(jout, 0o777)
+        # 0. Imports, each built from its post into a directory the file's own build can only read.
+        if imports:
+            stop = build_imports(key, imports, jdeps, done)
+            if stop: return stop
+        mounts = {'/job': jin, '/out': jout, **({'/deps': jdeps} if imports else {})}
         # 1. Build.
-        exit_code, log = run_box(key, ['lean', '-o', '/out/Main.olean', 'Main.lean'], {'/job': jin, '/out': jout}, BUILD_SECONDS, '/job')
+        exit_code, log = run_box(key, ['lean', '-o', '/out/Main.olean', 'Main.lean'], mounts, BUILD_SECONDS, '/job')
         warnings = len(WARNING_RE.findall(log))
         rec['warnings'] = warnings
         if exit_code is None:
@@ -251,21 +296,24 @@ def check(code, toolchain=None, mathlib=None):
             return done('failed', 'the build exited without writing its module (Main.olean)', output_excerpt=first_error(log))
         # Only Main.olean goes on to the checks, in a directory nothing from the build can write to.
         shutil.copyfile(olean, os.path.join(jchk, 'Main.olean'))
-        # 2. Kernel replay, in a fresh process: every declaration in Main through the kernel again.
-        rc, rlog = run_box(key, im['replay'], {'/checks': jchk}, CHECK_SECONDS, '/checks')
-        if rc is None:
-            return done('timeout', 'the kernel replay ran past the time limit', output_excerpt=rlog[-EXCERPT_CAP:])
-        if rc == KILLED:
-            return done('error', f'the kernel replay ran out of memory (the limit is {MEMORY})', output_excerpt=rlog[-EXCERPT_CAP:])
-        if rc != 0:
-            m = re.search(r"declaration '([^'\n]{1,200})'", rlog) or re.search(r"'([^'\n]{1,200})' has type", rlog)
-            return done('failed', f"the kernel replay rejected {m.group(1) if m else 'a declaration'}", output_excerpt=rlog[-EXCERPT_CAP:])
+        if imports: shutil.copytree(os.path.join(jdeps, 'LongTable'), os.path.join(jchk, 'LongTable'))
+        # 2. Kernel replay, in a fresh process: every declaration in Main (and in each import) through the kernel again.
+        for mod in ['Main'] + [i['module'] for i in imports]:
+            cmd = im['replay'][:-1] + [mod] if im['replay'][-1] == 'Main' else im['replay']
+            rc, rlog = run_box(key, cmd, {'/checks': jchk}, CHECK_SECONDS, '/checks')
+            if rc is None:
+                return done('timeout', 'the kernel replay ran past the time limit', output_excerpt=rlog[-EXCERPT_CAP:])
+            if rc == KILLED:
+                return done('error', f'the kernel replay ran out of memory (the limit is {MEMORY})', output_excerpt=rlog[-EXCERPT_CAP:])
+            if rc != 0:
+                m = re.search(r"declaration '([^'\n]{1,200})'", rlog) or re.search(r"'([^'\n]{1,200})' has type", rlog)
+                return done('failed', f"the kernel replay rejected {m.group(1) if m else 'a declaration'}{'' if mod == 'Main' else f' in the import {mod}'}", output_excerpt=rlog[-EXCERPT_CAP:])
         # 3. Axioms and statements, from the runner's own script against the built module.
         # Two processes, so only one copy of Mathlib's environment is in memory at a time: the axioms (from the module
         # imported plainly), then the statements (printed among the module's imports, with their notation).
         reports = {}
         for mode in ('axioms', 'statements'):
-            rc, plog = run_box(key, ['lean', '--run', im['report'], mode, 'Main'], {'/checks': jchk}, CHECK_SECONDS, '/checks')
+            rc, plog = run_box(key, ['lean', '--run', im['report_imports'] if imports else im['report'], mode, 'Main'], {'/checks': jchk}, CHECK_SECONDS, '/checks')
             if rc is None:
                 return done('timeout', f'the runner\'s {mode} report ran past {span(CHECK_SECONDS)}', output_excerpt=plog[-EXCERPT_CAP:])
             if rc == KILLED:
@@ -316,7 +364,9 @@ def parse_report(log, mode):
             if mode == 'statements':
                 return {str(t['name'])[:300]: str(t['statement'])[:2000] for t in j['statements'][:200]}
             thms = [{'name': str(t['name'])[:300], 'axioms': [str(a)[:200] for a in t['axioms']][:50],
-                     'local_constants': [str(a)[:200] for a in t.get('local_constants', [])][:30]} for t in j['theorems']][:200]
+                     'local_constants': [str(a)[:200] for a in t.get('local_constants', [])][:30],
+                     **({'imported_constants': [{'name': str(c['name'])[:200], 'module': str(c['module'])[:80]} for c in t['imported_constants'][:30]
+                                                if MODULE_RE.match(str(c.get('module', '')))]} if t.get('imported_constants') else {})} for t in j['theorems']][:200]
             if not all(NAME_RE.match(t['name']) for t in thms): return None
             return {'theorems': thms, 'declared_axioms': [str(a)[:200] for a in j['declared_axioms']][:50]}
         except (KeyError, TypeError, AttributeError):
@@ -417,7 +467,7 @@ def loop(dry_run, max_jobs, only_images=None):
             print(f'{slug} #{pid}: the daily cap is reached; it waits for the next run'); continue
         print(f'{slug} #{pid}: checking', flush=True)
         try:
-            rec = check(code, job.get('toolchain_requested'), job.get('mathlib'))
+            rec = check(code, job.get('toolchain_requested'), job.get('mathlib'), job.get('imports'))
         except Exception as e:  # a fault in the runner, not the file
             rec = {'language': 'lean', 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': f'runner fault: {type(e).__name__}: {str(e)[:200]}'}
         if rec['result'] not in ('unsupported', 'refused'): built += 1
