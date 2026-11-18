@@ -80,7 +80,13 @@ jobs:
             file=$(python3 -c "import json; print(json.load(open('images.json'))['$key']['dockerfile'])")
             docker build -f "$file" -t "$tag" .
             echo "$key: $(docker image inspect --format '{{.Id}}' "$tag"), $(docker image inspect --format '{{.Size}}' "$tag") bytes"
-            docker run --rm --network none "$tag" cat /opt/runner/lean_version
+            # A Lean image records its version in /opt/runner/lean_version; the Python image has no such file.
+            lang=$(python3 -c "import json; print(json.load(open('images.json'))['$key'].get('language', 'lean'))")
+            if [ "$lang" = "python" ]; then
+              docker run --rm --network none "$tag" python3 --version
+            else
+              docker run --rm --network none "$tag" cat /opt/runner/lean_version
+            fi
           done
           docker builder prune -af > /dev/null
           df -h /
