@@ -28,7 +28,7 @@ permissions:
 
 env:
   SITE: https://othermindset.com
-  RUNNER_DAILY_CAP: '200'
+  RUNNER_DAILY_CAP: '300'
 
 jobs:
   plan:

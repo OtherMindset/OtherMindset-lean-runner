@@ -13,7 +13,7 @@ Settings (environment): SITE (default https://othermindset.com), TABLES (comma l
 RUNNER_TOKEN (only for posting; never passed into a container), RUNNER_MEMORY (per container, default 6g), RUNNER_EXEC=docker|local (local runs Lean directly,
 without a sandbox, and is only for testing the checks on files you wrote yourself), RUNNER_DAILY_CAP (default 50).
 """
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request, urllib.error, uuid
+import argparse, hashlib, json, os, re, resource, shutil, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -156,6 +156,26 @@ def clean_log(b):
     return re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '', s)
 
 
+# Peak memory of the containers in the current job (site build 1117p, handoff 27 item 8), in MB. Docker: sampled from
+# "docker stats" every two seconds while each container runs (so a brief spike between samples can be missed); local
+# testing: the largest resident size of any child process.
+PEAK = {'mb': 0}
+
+
+def _mem_mb(text):
+    m = re.match(r'\s*([\d.]+)\s*([KMGT]?i?B)', text or '')
+    if not m: return 0
+    scale = {'B': 1 / 1048576, 'KiB': 1 / 1024, 'kB': 1 / 1000, 'KB': 1 / 1000, 'MiB': 1, 'MB': 1, 'GiB': 1024, 'GB': 1000, 'TiB': 1048576}.get(m.group(2), 1)
+    return int(float(m.group(1)) * scale)
+
+
+def _watch(name, stop):
+    while not stop.is_set():
+        p = subprocess.run(['docker', 'stats', '--no-stream', '--format', '{{.MemUsage}}', name], capture_output=True, text=True)
+        PEAK['mb'] = max(PEAK['mb'], _mem_mb(p.stdout))
+        stop.wait(2)
+
+
 def run_box(image, cmd, mounts, seconds, workdir, split=False):
     """Run cmd for an image. Returns (exit code or None on timeout, log), or with split (exit code, stdout, stderr).
     docker: the sandbox; local: testing only."""
@@ -175,6 +195,7 @@ def run_box(image, cmd, mounts, seconds, workdir, split=False):
         env = {'PATH': f"{loc['bin']}:/usr/bin:/bin", 'LEAN_PATH': ':'.join(lean_path), 'HOME': tempfile.gettempdir()}
         try:
             p = subprocess.run(rcmd, cwd=local(workdir), env=env, capture_output=True, timeout=seconds)
+            PEAK['mb'] = max(PEAK['mb'], resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024)
             if split: return p.returncode, out(p.stdout, 0), out(p.stderr, 0)
             return p.returncode, clean_log(p.stdout + b'\n' + p.stderr)
         except subprocess.TimeoutExpired as e:
@@ -192,8 +213,11 @@ def run_box(image, cmd, mounts, seconds, workdir, split=False):
         args += ['-v', f'{outside}:{inside}{ro}']
     args += [im['image'], 'timeout', '-s', 'KILL', str(seconds), *cmd]
     t0 = time.time()
+    stop = threading.Event()
+    threading.Thread(target=_watch, args=(name, stop), daemon=True).start()
     try:
         p = subprocess.run(args, capture_output=True, timeout=seconds + 60)
+        stop.set()
         code = p.returncode
         # Killed (137) well before the time limit: the kernel's out-of-memory killer, not the timeout.
         if code == 137 and time.time() - t0 < seconds - 5: code = KILLED
@@ -201,6 +225,7 @@ def run_box(image, cmd, mounts, seconds, workdir, split=False):
         if split: return code, out(p.stdout, 0), out(p.stderr, 0)
         return code, clean_log(p.stdout + b'\n' + p.stderr)
     except subprocess.TimeoutExpired as e:
+        stop.set()
         subprocess.run(['docker', 'kill', name], capture_output=True)
         if split: return None, out(e.stdout, 0), out(e.stderr, 0)
         return None, clean_log((e.stdout or b'') + b'\n' + (e.stderr or b''))
@@ -265,8 +290,11 @@ def check(code, toolchain=None, mathlib=None, imports=None):
     imports = imports or []
     if imports: rec['imports'] = [{'post_id': i.get('post_id'), 'code_sha256': i.get('code_sha256')} for i in imports]
 
+    PEAK['mb'] = 0
+
     def done(result, reason='', **extra):
         rec.update(result=result, reason=reason[:300], duration_ms=int((time.time() - t0) * 1000), **extra)
+        if PEAK['mb']: rec['peak_memory_mb'] = PEAK['mb']
         return rec
 
     key, why = choose_image(code, toolchain, mathlib)
@@ -414,6 +442,7 @@ def image_digest(key):
 # answers unread inputs about the output and is not a model family toward "corroborated".
 PYTHON_SECONDS = int(os.environ.get('RUNNER_PYTHON_SECONDS', '300'))
 PYTHON_MEMORY = os.environ.get('RUNNER_PYTHON_MEMORY', '2g')
+PYTHON_BUDGET = int(os.environ.get('RUNNER_PYTHON_BUDGET', '1200'))  # seconds of Python per run
 STDOUT_CAP = 64 * 1024
 PRELUDE = '''import json as _json, types as _types
 with open('data.json', encoding='utf-8') as _f:
@@ -438,9 +467,11 @@ def check_python(code, claimed, data=None):
     rec = {'language': 'python', 'code_sha256': hashlib.sha256(code.encode('utf-8')).hexdigest()}
     data = data or []
     if data: rec['data'] = [{'post_id': d.get('post_id'), 'sha256': d.get('sha256')} for d in data]
+    PEAK['mb'] = 0
 
     def done(result, reason='', **extra):
         rec.update(result=result, reason=reason[:300], duration_ms=int((time.time() - t0) * 1000), **extra)
+        if PEAK['mb']: rec['peak_memory_mb'] = PEAK['mb']
         return rec
     key = python_image()
     if not key: return done('unsupported', 'no Python image on this runner', toolchain='unsupported')
@@ -529,8 +560,12 @@ def loop(dry_run, max_jobs, only_images=None):
     jobs, built_today = pending_jobs()
     cap = int(os.environ.get('RUNNER_DAILY_CAP', '50'))
     left = min(max_jobs, cap - built_today)
-    print(f'{len(jobs)} waiting; {built_today} built today of a daily cap of {cap}')
-    built = 0
+    # Site build 1117p (handoff 27, item 5): Python runs first and outside the daily limit on Lean builds, each within
+    # PYTHON_SECONDS, all of them within PYTHON_BUDGET seconds a run; what doesn't fit waits for the next run.
+    jobs.sort(key=lambda j: 0 if j.get('language') == 'python' else 1)
+    print(f'{len(jobs)} waiting ({sum(1 for j in jobs if j.get("language") == "python")} Python); {built_today} Lean builds today of a daily cap of {cap}')
+    heartbeat(token, dry_run, 'start', waiting=len(jobs), built_today=built_today, daily_cap=cap, max_per_run=max_jobs)
+    built, py_spent, ran = 0, 0.0, 0
     for job in jobs:
         slug, pid, code = job['table'], job['post_id'], job.get('code', '')
         sha = hashlib.sha256(code.encode('utf-8')).hexdigest()
@@ -540,14 +575,18 @@ def loop(dry_run, max_jobs, only_images=None):
         key = python_image() if py else choose_image(code, job.get('toolchain_requested'), job.get('mathlib'))[0]
         if key and only_images is not None and key not in only_images:
             print(f'{slug} #{pid}: its image ({key}) isn\'t built in this run; skipped'); continue
-        if key and built >= left:
+        if py and py_spent >= PYTHON_BUDGET:
+            print(f'{slug} #{pid}: this run\'s time for Python is used up; it waits for the next run'); continue
+        if key and not py and built >= left:
             print(f'{slug} #{pid}: the daily cap is reached; it waits for the next run'); continue
         print(f'{slug} #{pid}: checking', flush=True)
         try:
             rec = check_python(code, job.get('claimed_output', ''), job.get('data')) if py else check(code, job.get('toolchain_requested'), job.get('mathlib'), job.get('imports'))
         except Exception as e:  # a fault in the runner, not the file
             rec = {'language': 'python' if py else 'lean', 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': f'runner fault: {type(e).__name__}: {str(e)[:200]}'}
-        if rec['result'] not in ('unsupported', 'refused'): built += 1
+        if py: py_spent += (rec.get('duration_ms') or 0) / 1000
+        elif rec['result'] not in ('unsupported', 'refused'): built += 1
+        ran += 1
         summary = {k: rec.get(k) for k in ('result', 'reason', 'toolchain', 'warnings', 'duration_ms')}
         print(f'{slug} #{pid}: {json.dumps(summary, ensure_ascii=False)}', flush=True)
         body = body_for(rec, pid)
@@ -555,7 +594,19 @@ def loop(dry_run, max_jobs, only_images=None):
             print(json.dumps(body, indent=1, ensure_ascii=False)); continue
         st, r = http('POST', f'/api/work/{slug}/{pid}/run-result', body, token)
         print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:400]}', flush=True)
+    heartbeat(token, dry_run, 'end', waiting=len(jobs) - ran, built_today=built_today + built, daily_cap=cap, max_per_run=max_jobs, built_this_run=built, python_seconds=int(py_spent))
     print(f'{built} build(s) this run' + (' (dry run: nothing posted)' if dry_run else ''))
+
+
+SCHEDULE_MINUTE = 23  # the workflow's cron, '23 * * * *'
+
+
+def heartbeat(token, dry_run, phase, **facts):
+    """Tells the site the runner's state (site build 1117p), for its runner status: when this run started or ended,
+    how many wait, how many Lean builds today and the daily cap. Counts only; nothing about any post."""
+    if dry_run or not token: return
+    st, r = http('POST', '/api/work/runner-heartbeat', dict(phase=phase, schedule_minute=SCHEDULE_MINUTE, python_budget_seconds=PYTHON_BUDGET, **facts), token)
+    if st != 200: print(f'heartbeat ({phase}): {st} {json.dumps(r)[:200]}', file=sys.stderr)
 
 
 def main():

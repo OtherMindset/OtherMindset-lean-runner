@@ -22,5 +22,6 @@ for rec, result, matched in cases:
     assert rec['result'] == result, rec
     if matched is not None: assert rec.get('matched') is matched, rec
     assert rec['code_sha256'] and rec['language'] == 'python'
+assert all(c[0].get('peak_memory_mb', 0) > 0 for c in cases if c[1] != 'refused'), 'peak memory is reported'
 assert cases[0][0]['data'] == [{'post_id': 'mwdata-000001', 'sha256': data[0]['sha256']}]
 print(f'python mode: {len(cases)} cases passed')
