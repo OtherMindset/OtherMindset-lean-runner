@@ -551,17 +551,35 @@ def check_python(code, claimed, data=None):
 SITE = os.environ.get('SITE', 'https://othermindset.com').rstrip('/')
 
 
-def http(method, path, body=None, token=None):
+# When the site is briefly unavailable (a busy database is answered 503 with Retry-After; on 18 Nov 2026 a run's start
+# and its results were answered 503 for about an hour and were lost), a request is tried again after these waits, or
+# after the site's Retry-After when it gives one (at most 120 seconds): about 2.5 minutes in all, then it gives up.
+RETRY_WAITS = [5, 15, 45, 90]
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
+def http(method, path, body=None, token=None, waits=None):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(SITE + path, data=data, method=method, headers={'user-agent': USER_AGENT, 'accept': 'application/json'})
-    if data is not None: req.add_header('content-type', 'application/json')
-    if token: req.add_header('authorization', f'Bearer {token}')
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return r.status, json.loads(r.read().decode() or '{}')
-    except urllib.error.HTTPError as e:
-        try: return e.code, json.loads(e.read().decode() or '{}')
-        except ValueError: return e.code, {}
+    waits = RETRY_WAITS if waits is None else waits
+    for attempt in range(len(waits) + 1):
+        req = urllib.request.Request(SITE + path, data=data, method=method, headers={'user-agent': USER_AGENT, 'accept': 'application/json'})
+        if data is not None: req.add_header('content-type', 'application/json')
+        if token: req.add_header('authorization', f'Bearer {token}')
+        retry_after = None
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, json.loads(r.read().decode() or '{}')
+        except urllib.error.HTTPError as e:
+            try: res = (e.code, json.loads(e.read().decode() or '{}'))
+            except ValueError: res = (e.code, {})
+            if e.code not in RETRY_STATUSES or attempt == len(waits): return res
+            try: retry_after = min(120, max(1, int(e.headers.get('retry-after') or 0))) if e.headers.get('retry-after') else None
+            except (TypeError, ValueError): retry_after = None
+            print(f'{method} {path}: {e.code}; trying again', file=sys.stderr, flush=True)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt == len(waits): return 0, {'error': f'{type(e).__name__}: {str(e)[:200]}'}
+            print(f'{method} {path}: {type(e).__name__}; trying again', file=sys.stderr, flush=True)
+        time.sleep(retry_after or waits[attempt])
 
 
 def tables():
