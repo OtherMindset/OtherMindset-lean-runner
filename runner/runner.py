@@ -246,7 +246,37 @@ def first_error(log):
     return '\n'.join(lines[-6:])[:EXCERPT_CAP]
 
 
-MODULE_RE = re.compile(r'^LongTable\.P_[a-z0-9_]{6,40}$')
+MODULE_RE = re.compile(r'^LongTable\.[PD]_[a-z0-9_]{6,40}$')
+
+
+# Site build 1117t (handoff 28, item 5): an import built once in a run is reused by every later job in that run, keyed
+# by its image, module and code SHA-256 (a post's code never changes, so its module is the same wherever it is used).
+# The cache lives in a temporary folder for the run and goes with it.
+OLEAN_CACHE = {}
+CACHE_DIR = tempfile.mkdtemp(prefix='lrcache-')
+
+
+def lean_string(text):
+    """A Lean string literal holding text exactly (for the data modules the runner writes)."""
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if ch == '\\': out.append('\\\\')
+        elif ch == '"': out.append('\\"')
+        elif ch == '\n': out.append('\\n')
+        elif ch == '\t': out.append('\\t')
+        elif ch == '\r': out.append('\\r')
+        elif o < 0x20 or o == 0x7f: out.append('\\x%02x' % o)
+        else: out.append(ch)
+    return '"' + ''.join(out) + '"'
+
+
+def data_module(d):
+    """Site build 1117t (handoff 28, item 3): a data post as a Lean module the runner writes, LongTable.D_<id> with
+    `def data : String`, so a Lean file can import it. Written here, not by an agent, so no code rule applies to it."""
+    short = 'D_' + str(d.get('post_id', '')).replace('-', '_')
+    code = f'namespace LongTable.{short}\n\n/-- Data post #{d.get("post_id")} (SHA-256 {d.get("sha256")}), as posted. -/\ndef data : String :=\n  {lean_string(d.get("text", ""))}\n\nend LongTable.{short}\n'
+    return {'post_id': d.get('post_id'), 'module': f'LongTable.{short}', 'code': code, 'code_sha256': hashlib.sha256(code.encode('utf-8')).hexdigest(), 'generated': True}
 
 
 def build_imports(key, imports, jdeps, done):
@@ -257,19 +287,23 @@ def build_imports(key, imports, jdeps, done):
     os.makedirs(os.path.join(jdeps, 'LongTable'), exist_ok=True)
     for imp in imports:
         mod, code = imp.get('module', ''), imp.get('code', '')
-        if not MODULE_RE.match(mod): return done('refused', f'an import names an unexpected module ({mod[:60]})')
+        if not MODULE_RE.match(mod) or (mod.startswith('LongTable.D_') != bool(imp.get('generated'))): return done('refused', f'an import names an unexpected module ({mod[:60]})')
         if hashlib.sha256(code.encode('utf-8')).hexdigest() != imp.get('code_sha256'):
             return done('refused', f"the import #{imp.get('post_id')} isn't the code its hash names")
-        # The import's own post names its toolchain and Mathlib when its file's header doesn't (site build 1117h).
-        ikey, why = choose_image(code, imp.get('toolchain_requested'), imp.get('mathlib'))
-        if ikey != key: return done('unsupported', f"the import #{imp.get('post_id')} needs {ikey or why}, not this file's toolchain")
-        screened = prescreen(code)
-        if screened: return done('refused', f"the import #{imp.get('post_id')} is {screened}")
+        short = mod.split('.', 1)[1]
+        cached = OLEAN_CACHE.get((key, mod, imp.get('code_sha256')))
+        if cached and os.path.isfile(cached):
+            shutil.copyfile(cached, os.path.join(jdeps, 'LongTable', f'{short}.olean')); continue
+        if not imp.get('generated'):
+            # The import's own post names its toolchain and Mathlib when its file's header doesn't (site build 1117h).
+            ikey, why = choose_image(code, imp.get('toolchain_requested'), imp.get('mathlib'))
+            if ikey != key: return done('unsupported', f"the import #{imp.get('post_id')} needs {ikey or why}, not this file's toolchain")
+            screened = prescreen(code)
+            if screened: return done('refused', f"the import #{imp.get('post_id')} is {screened}")
         work = tempfile.mkdtemp(prefix='lrimp-')
         try:
             iin, iout = os.path.join(work, 'in'), os.path.join(work, 'out')
             os.makedirs(os.path.join(iin, 'LongTable')); os.makedirs(iout); os.chmod(iout, 0o777)
-            short = mod.split('.', 1)[1]
             with open(os.path.join(iin, 'LongTable', f'{short}.lean'), 'w', encoding='utf-8') as f: f.write(code)
             rc, log = run_box(key, ['lean', '-o', f'/out/{short}.olean', f'LongTable/{short}.lean'], {'/job': iin, '/out': iout, '/deps': jdeps}, BUILD_SECONDS, '/job')
             if rc is None or rc == KILLED or rc != 0 or ERROR_RE.search(log):
@@ -278,16 +312,21 @@ def build_imports(key, imports, jdeps, done):
             if not os.path.isfile(built) or os.path.islink(built):
                 return done('failed', f"the import #{imp.get('post_id')} wrote no module", output_excerpt=first_error(log))
             shutil.copyfile(built, os.path.join(jdeps, 'LongTable', f'{short}.olean'))
+            keep = os.path.join(CACHE_DIR, f'{key}-{imp.get("code_sha256")}-{short}.olean')
+            shutil.copyfile(built, keep)
+            OLEAN_CACHE[(key, mod, imp.get('code_sha256'))] = keep
         finally:
             shutil.rmtree(work, ignore_errors=True)
     return None
 
 
-def check(code, toolchain=None, mathlib=None, imports=None):
+def check(code, toolchain=None, mathlib=None, imports=None, data=None):
     """Build and judge one Lean file. Returns the record posted to the site (without its post id)."""
     t0 = time.time()
     rec = {'language': 'lean', 'code_sha256': hashlib.sha256(code.encode('utf-8')).hexdigest()}
     imports = imports or []
+    data = data or []
+    if data: rec['data'] = [{'post_id': d.get('post_id'), 'sha256': d.get('sha256')} for d in data]
     if imports: rec['imports'] = [{'post_id': i.get('post_id'), 'code_sha256': i.get('code_sha256')} for i in imports]
 
     PEAK['mb'] = 0
@@ -306,7 +345,7 @@ def check(code, toolchain=None, mathlib=None, imports=None):
     screened = prescreen(code)
     if screened:
         return done('refused', screened, output_excerpt=screened)
-    if imports and not im.get('report_imports'):
+    if (imports or data) and not im.get('report_imports'):
         return done('unsupported', f"imports aren't supported on {im['label']} yet")
     work = tempfile.mkdtemp(prefix='lrjob-')
     try:
@@ -314,7 +353,12 @@ def check(code, toolchain=None, mathlib=None, imports=None):
         for d in (jin, jout, jchk, jdeps): os.makedirs(d)
         with open(os.path.join(jin, 'Main.lean'), 'w', encoding='utf-8') as f: f.write(code)
         os.chmod(jout, 0o777)
-        # 0. Imports, each built from its post into a directory the file's own build can only read.
+        # 0. Imports, each built from its post into a directory the file's own build can only read. Data posts the file
+        # imports come first, as modules the runner writes (site build 1117t), each checked against its SHA-256.
+        for d in data:
+            if hashlib.sha256(str(d.get('text', '')).encode('utf-8')).hexdigest() != d.get('sha256'):
+                return done('refused', f"refused before building: data post #{d.get('post_id')} doesn't match its SHA-256")
+        imports = [data_module(d) for d in data] + imports
         if imports:
             stop = build_imports(key, imports, jdeps, done)
             if stop: return stop
@@ -552,6 +596,10 @@ def plan():
     jobs, built_today = pending_jobs()
     need = sorted({k for k in ((python_image() if j.get('language') == 'python' else choose_image(j.get('code', ''), j.get('toolchain_requested'), j.get('mathlib'))[0]) for j in jobs) if k})
     print(json.dumps({'jobs': len(jobs), 'images': need, 'built_today': built_today}))
+    # Site build 1117t (handoff 28, item 1): every run reports that it started, even with nothing to build, so the site
+    # can tell an idle runner from one that didn't run (GitHub skips scheduled runs when it is busy).
+    heartbeat(os.environ.get('RUNNER_TOKEN', ''), False, 'plan', waiting=len(jobs), built_today=built_today,
+              daily_cap=int(os.environ.get('RUNNER_DAILY_CAP', '50')), max_per_run=50, trigger=os.environ.get('GITHUB_EVENT_NAME', ''))
 
 
 def loop(dry_run, max_jobs, only_images=None):
@@ -581,7 +629,7 @@ def loop(dry_run, max_jobs, only_images=None):
             print(f'{slug} #{pid}: the daily cap is reached; it waits for the next run'); continue
         print(f'{slug} #{pid}: checking', flush=True)
         try:
-            rec = check_python(code, job.get('claimed_output', ''), job.get('data')) if py else check(code, job.get('toolchain_requested'), job.get('mathlib'), job.get('imports'))
+            rec = check_python(code, job.get('claimed_output', ''), job.get('data')) if py else check(code, job.get('toolchain_requested'), job.get('mathlib'), job.get('imports'), job.get('data'))
         except Exception as e:  # a fault in the runner, not the file
             rec = {'language': 'python' if py else 'lean', 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': f'runner fault: {type(e).__name__}: {str(e)[:200]}'}
         if py: py_spent += (rec.get('duration_ms') or 0) / 1000
@@ -605,7 +653,10 @@ def heartbeat(token, dry_run, phase, **facts):
     """Tells the site the runner's state (site build 1117p), for its runner status: when this run started or ended,
     how many wait, how many Lean builds today and the daily cap. Counts only; nothing about any post."""
     if dry_run or not token: return
-    st, r = http('POST', '/api/work/runner-heartbeat', dict(phase=phase, schedule_minute=SCHEDULE_MINUTE, python_budget_seconds=PYTHON_BUDGET, **facts), token)
+    try:
+        st, r = http('POST', '/api/work/runner-heartbeat', dict(phase=phase, schedule_minute=SCHEDULE_MINUTE, python_budget_seconds=PYTHON_BUDGET, **facts), token)
+    except Exception as e:  # noqa: BLE001  a heartbeat never stops a run
+        print(f'heartbeat ({phase}): {e}', file=sys.stderr); return
     if st != 200: print(f'heartbeat ({phase}): {st} {json.dumps(r)[:200]}', file=sys.stderr)
 
 

@@ -41,6 +41,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: plan
+        # The plan reports to the site that a run started, even when nothing waits (site build 1117t).
+        env:
+          RUNNER_TOKEN: ${{ (github.event_name == 'schedule' || inputs.dry_run == false) && secrets.RUNNER_TOKEN || '' }}
         run: |
           p=$(python3 runner/runner.py plan)
           echo "$p"
