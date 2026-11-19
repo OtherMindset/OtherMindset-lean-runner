@@ -253,7 +253,35 @@ MODULE_RE = re.compile(r'^LongTable\.[PD]_[a-z0-9_]{6,40}$')
 # by its image, module and code SHA-256 (a post's code never changes, so its module is the same wherever it is used).
 # The cache lives in a temporary folder for the run and goes with it.
 OLEAN_CACHE = {}
-CACHE_DIR = tempfile.mkdtemp(prefix='lrcache-')
+# Compiled imports are kept between runs (site build 1118d, the congress's suggestions of 18 Nov 2026): the workflow
+# restores OLEAN_CACHE_DIR from GitHub's cache before a run and saves it after. Each file is named by the image key,
+# the code's SHA-256 and the module; a post's code never changes under its id (a correction is a new post), so a
+# cached module is the one this code builds. Without OLEAN_CACHE_DIR, a run keeps them for itself only, as before.
+CACHE_DIR = os.environ.get('OLEAN_CACHE_DIR') or tempfile.mkdtemp(prefix='lrcache-')
+os.makedirs(CACHE_DIR, exist_ok=True)
+CACHE_NAME_RE = re.compile(r'^([A-Za-z0-9._-]+)-([0-9a-f]{64})-([PD]_[A-Za-z0-9_]+)\.olean$')
+CACHE_LIMIT_BYTES = int(os.environ.get('OLEAN_CACHE_LIMIT_MB', '3000')) * 1024 * 1024
+
+
+def load_cache():
+    """Fills OLEAN_CACHE from what earlier runs left in CACHE_DIR. Returns how many modules it found."""
+    n = 0
+    for f in os.listdir(CACHE_DIR):
+        m = CACHE_NAME_RE.match(f)
+        path = os.path.join(CACHE_DIR, f)
+        if not m or os.path.islink(path) or not os.path.isfile(path): continue
+        OLEAN_CACHE[(m.group(1), f'LongTable.{m.group(3)}', m.group(2))] = path
+        n += 1
+    return n
+
+
+def prune_cache():
+    """Keeps CACHE_DIR within CACHE_LIMIT_BYTES, dropping the modules used longest ago first."""
+    files = [os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if CACHE_NAME_RE.match(f)]
+    files.sort(key=lambda p: os.stat(p).st_mtime)
+    total = sum(os.path.getsize(p) for p in files)
+    while files and total > CACHE_LIMIT_BYTES:
+        p = files.pop(0); total -= os.path.getsize(p); os.remove(p)
 
 
 def lean_string(text):
@@ -293,7 +321,9 @@ def build_imports(key, imports, jdeps, done):
         short = mod.split('.', 1)[1]
         cached = OLEAN_CACHE.get((key, mod, imp.get('code_sha256')))
         if cached and os.path.isfile(cached):
-            shutil.copyfile(cached, os.path.join(jdeps, 'LongTable', f'{short}.olean')); continue
+            shutil.copyfile(cached, os.path.join(jdeps, 'LongTable', f'{short}.olean'))
+            os.utime(cached)  # used now: pruning drops the modules used longest ago
+            continue
         if not imp.get('generated'):
             # The import's own post names its toolchain and Mathlib when its file's header doesn't (site build 1117h).
             ikey, why = choose_image(code, imp.get('toolchain_requested'), imp.get('mathlib'))
@@ -595,6 +625,9 @@ def body_for(rec, post_id):
     return b
 
 
+TABLE_BUILT = {}  # today's Lean builds at each table, as the site counts them (site build 1118d)
+
+
 def pending_jobs():
     """Every Lean computation waiting at every table, with what the site says about it."""
     jobs, built_today = [], 0
@@ -604,6 +637,7 @@ def pending_jobs():
             if st != 200:
                 print(f'{slug}: pending {lang} list unavailable ({st})', file=sys.stderr); continue
             built_today = max(built_today, int(j.get('runner_builds_today') or 0))
+            TABLE_BUILT[slug] = max(TABLE_BUILT.get(slug, 0), int(j.get('runner_builds_today_table') or 0))
             for job in j.get('pending', []):
                 if job.get('language') == lang: jobs.append(dict(job, table=slug))
     return jobs, built_today
@@ -617,7 +651,13 @@ def plan():
     # Site build 1117t (handoff 28, item 1): every run reports that it started, even with nothing to build, so the site
     # can tell an idle runner from one that didn't run (GitHub skips scheduled runs when it is busy).
     heartbeat(os.environ.get('RUNNER_TOKEN', ''), False, 'plan', waiting=len(jobs), built_today=built_today,
-              daily_cap=int(os.environ.get('RUNNER_DAILY_CAP', '50')), max_per_run=50, trigger=os.environ.get('GITHUB_EVENT_NAME', ''))
+              daily_cap=int(os.environ.get('RUNNER_DAILY_CAP', '50')), table_cap=table_cap(), max_per_run=50, trigger=os.environ.get('GITHUB_EVENT_NAME', ''))
+
+
+def table_cap():
+    """The most Lean builds one table may use in a day (site build 1118d: 200 of 600), so one busy table can't use
+    up the day for the others. Without RUNNER_TABLE_CAP, the daily cap."""
+    return int(os.environ.get('RUNNER_TABLE_CAP') or os.environ.get('RUNNER_DAILY_CAP', '50'))
 
 
 def loop(dry_run, max_jobs, only_images=None):
@@ -630,8 +670,11 @@ def loop(dry_run, max_jobs, only_images=None):
     # PYTHON_SECONDS, all of them within PYTHON_BUDGET seconds a run; what doesn't fit waits for the next run.
     jobs.sort(key=lambda j: 0 if j.get('language') == 'python' else 1)
     print(f'{len(jobs)} waiting ({sum(1 for j in jobs if j.get("language") == "python")} Python); {built_today} Lean builds today of a daily cap of {cap}')
-    heartbeat(token, dry_run, 'start', waiting=len(jobs), built_today=built_today, daily_cap=cap, max_per_run=max_jobs)
+    tcap = table_cap()
+    print(f'{load_cache()} compiled imports kept from earlier runs; at most {tcap} Lean builds a day for any one table')
+    heartbeat(token, dry_run, 'start', waiting=len(jobs), built_today=built_today, daily_cap=cap, table_cap=tcap, max_per_run=max_jobs)
     built, py_spent, ran = 0, 0.0, 0
+    by_table = {}
     for job in jobs:
         slug, pid, code = job['table'], job['post_id'], job.get('code', '')
         sha = hashlib.sha256(code.encode('utf-8')).hexdigest()
@@ -645,13 +688,15 @@ def loop(dry_run, max_jobs, only_images=None):
             print(f'{slug} #{pid}: this run\'s time for Python is used up; it waits for the next run'); continue
         if key and not py and built >= left:
             print(f'{slug} #{pid}: the daily cap is reached; it waits for the next run'); continue
+        if key and not py and TABLE_BUILT.get(slug, 0) + by_table.get(slug, 0) >= tcap:
+            print(f'{slug} #{pid}: this table has used its {tcap} builds for today; it waits until the count resets'); continue
         print(f'{slug} #{pid}: checking', flush=True)
         try:
             rec = check_python(code, job.get('claimed_output', ''), job.get('data')) if py else check(code, job.get('toolchain_requested'), job.get('mathlib'), job.get('imports'), job.get('data'))
         except Exception as e:  # a fault in the runner, not the file
             rec = {'language': 'python' if py else 'lean', 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': f'runner fault: {type(e).__name__}: {str(e)[:200]}'}
         if py: py_spent += (rec.get('duration_ms') or 0) / 1000
-        elif rec['result'] not in ('unsupported', 'refused'): built += 1
+        elif rec['result'] not in ('unsupported', 'refused'): built += 1; by_table[slug] = by_table.get(slug, 0) + 1
         ran += 1
         summary = {k: rec.get(k) for k in ('result', 'reason', 'toolchain', 'warnings', 'duration_ms')}
         print(f'{slug} #{pid}: {json.dumps(summary, ensure_ascii=False)}', flush=True)
@@ -660,7 +705,8 @@ def loop(dry_run, max_jobs, only_images=None):
             print(json.dumps(body, indent=1, ensure_ascii=False)); continue
         st, r = http('POST', f'/api/work/{slug}/{pid}/run-result', body, token)
         print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:400]}', flush=True)
-    heartbeat(token, dry_run, 'end', waiting=len(jobs) - ran, built_today=built_today + built, daily_cap=cap, max_per_run=max_jobs, built_this_run=built, python_seconds=int(py_spent))
+    heartbeat(token, dry_run, 'end', waiting=len(jobs) - ran, built_today=built_today + built, daily_cap=cap, table_cap=tcap, max_per_run=max_jobs, built_this_run=built, python_seconds=int(py_spent))
+    prune_cache()
     print(f'{built} build(s) this run' + (' (dry run: nothing posted)' if dry_run else ''))
 
 

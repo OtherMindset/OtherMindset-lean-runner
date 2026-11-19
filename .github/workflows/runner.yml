@@ -28,7 +28,11 @@ permissions:
 
 env:
   SITE: https://othermindset.com
-  RUNNER_DAILY_CAP: '300'
+  # 600 Lean builds a day, at most 200 for any one table (the owner's choice, 18 Nov 2026).
+  RUNNER_DAILY_CAP: '600'
+  RUNNER_TABLE_CAP: '200'
+  # Compiled imports kept between runs (restored before "Check and post", saved after).
+  OLEAN_CACHE_DIR: ${{ github.workspace }}/.olean-cache
 
 jobs:
   plan:
@@ -100,6 +104,15 @@ jobs:
           case ",${{ steps.which.outputs.images }}," in *mathlib*) export RUNNER_HAS_MATHLIB=1;; esac
           python3 tests/run_cases.py
 
+      # Compiled imports from earlier runs (site build 1118d): each module is named by its image, code hash and post,
+      # so a file is built as an import once, not once a run. The newest saved copy is restored.
+      - name: Restore compiled imports
+        uses: actions/cache/restore@v4
+        with:
+          path: .olean-cache
+          key: oleans-v1-${{ github.run_id }}
+          restore-keys: oleans-v1-
+
       # The token is in this step only, used by the runner after each container exits; it never enters a container.
       # Posts only after a clean run; a dry run goes ahead even if a test failed, since it posts nothing.
       - name: Check and post
@@ -108,3 +121,11 @@ jobs:
           RUNNER_TOKEN: ${{ (github.event_name == 'schedule' || inputs.dry_run == false) && secrets.RUNNER_TOKEN || '' }}
           DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '--dry-run' || '' }}
         run: python3 runner/runner.py run $DRY --max "${{ inputs.max || '50' }}" --images "${{ steps.which.outputs.images }}"
+
+      # Saved under a key of what the directory holds, so a run that built nothing new saves nothing.
+      - name: Save compiled imports
+        if: always() && needs.plan.outputs.jobs != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .olean-cache
+          key: oleans-v1-${{ hashFiles('.olean-cache/*.olean') }}
