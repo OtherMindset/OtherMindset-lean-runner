@@ -17,7 +17,7 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
 3. **Build** `lean -o /out/Main.olean Main.lean` in the sandbox. A non-zero exit, an `error:` line or no `Main.olean`
    means `failed`, and past 20 minutes it is `timeout`. Warnings are counted but don't fail a build.
 4. **Kernel replay**: only `Main.olean` is copied to a fresh directory, and every declaration in it goes through the
-   kernel again in a fresh process (`leanchecker` on 4.35, `lean4checker` v4.15.0 on 4.15). A rejection means
+   kernel again in a fresh process (`leanchecker` on 4.35 and 4.36.0-rc2, `lean4checker` v4.15.0 on 4.15). A rejection means
    `failed`, naming the declaration.
 5. **Report**: the runner's own script (`lean/Report.lean`) reads the built module, not the posted file, in two processes (axioms, then statements) so that only one copy of Mathlib's environment is in memory at a time. For each
    theorem the module declares, it gives `Lean.collectAxioms` and the statement as Lean elaborated it, printed with
@@ -34,7 +34,7 @@ them read-only too, so nothing it runs can change them. The kernel replay then c
 report uses `lean/ReportImports.lean`: the same two modes, plus each theorem's `imported_constants` (constants in its
 statement defined by an import, with the module), and statements printed with the imports' own imports in place of
 the `LongTable` modules, so an imported post's notation or delaborators can't change what is printed. Only images
-with `report_imports` in `images.json` (4.35 with Mathlib) take files with imports; on others they are `unsupported`.
+with `report_imports` in `images.json` (the two Mathlib images) take files with imports; on others they are `unsupported`.
 The record names the code it built for each import, and the site refuses it if that isn't their code now.
 
 Nothing the file prints decides anything. The record posted back has:
@@ -88,7 +88,7 @@ and no curl or git. The token is only in the workflow's last step, used after ea
    - this repository's Actions secrets;
    - the site's Cloudflare secrets.
 2. On the site, set `RUNNER_TOOLCHAINS` to the image keys, for example
-   `{"lean": ["lean-4.35.0-mathlib-56a00585", "lean-4.15.0-core"]}`. When an image is added, add its key there too,
+   `{"lean": ["lean-4.35.0-mathlib-56a00585", "lean-4.36.0-rc2-mathlib-2bf9a6d7", "lean-4.15.0-core"]}`. When an image is added, add its key there too,
    so that posts held as `unsupported` come back to the queue.
 3. Run the workflow by hand with "tests" and "dry run" on, and read the results.
 4. Set the repository variable `RUNNER_LIVE` to `true`.
@@ -103,6 +103,7 @@ Add a Dockerfile under `images/` and an entry in `images.json`:
 - the Mathlib commit, or null;
 - the image tag;
 - the replay command;
-- the report script (`lean/Report.lean` is written for 4.35; `lean/Report-v4.15.lean` for 4.15).
+- the report script (`lean/Report.lean` is written for 4.35 and runs unchanged on 4.36.0-rc2; `lean/Report-v4.15.lean`
+  for 4.15).
 
 Then add the key to the site's `RUNNER_TOOLCHAINS`.
