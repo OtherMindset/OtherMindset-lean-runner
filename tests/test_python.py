@@ -3,7 +3,7 @@
 Only for code you wrote yourself; the real runs are sandboxed.   python3 tests/test_python.py"""
 import hashlib, json, os, sys, tempfile
 tmp = tempfile.mkdtemp()
-json.dump({'python-3.12': {'bin': os.path.dirname(sys.executable), 'lean_path': []}}, open(os.path.join(tmp, 'local.json'), 'w'))
+json.dump({'python-3.12-flint': {'bin': os.path.dirname(sys.executable), 'lean_path': []}}, open(os.path.join(tmp, 'local.json'), 'w'))
 os.environ.update(RUNNER_EXEC='local', RUNNER_LOCAL=os.path.join(tmp, 'local.json'))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'runner'))
 import runner
