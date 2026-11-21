@@ -8,6 +8,11 @@
   "toolchain": "4.35.0",
   "result": "passed"
  },
+ "ok_core.lean@4.36": {
+  "file": "ok_core.lean",
+  "toolchain": "4.36.0-rc2",
+  "result": "passed"
+ },
  "sorry.lean": {
   "toolchain": "4.15.0",
   "result": "failed",
@@ -40,6 +45,15 @@
    "native_decide"
   ]
  },
+ "native.lean@4.36": {
+  "file": "native.lean",
+  "toolchain": "4.36.0-rc2",
+  "result": "failed",
+  "reason_has": [
+   "big",
+   "native_decide"
+  ]
+ },
  "none.lean": {
   "toolchain": "4.15.0",
   "result": "failed",
@@ -54,8 +68,24 @@
    "skipKernelTC"
   ]
  },
+ "skip_literal.lean@4.36": {
+  "file": "skip_literal.lean",
+  "toolchain": "4.36.0-rc2",
+  "result": "refused",
+  "reason_has": [
+   "skipKernelTC"
+  ]
+ },
  "skip_hidden.lean": {
   "toolchain": "4.35.0",
+  "result": "failed",
+  "reason_has": [
+   "kernel replay"
+  ]
+ },
+ "skip_hidden.lean@4.36": {
+  "file": "skip_hidden.lean",
+  "toolchain": "4.36.0-rc2",
   "result": "failed",
   "reason_has": [
    "kernel replay"
