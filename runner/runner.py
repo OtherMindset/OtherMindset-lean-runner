@@ -734,7 +734,8 @@ def pending_jobs():
     jobs, built_today = [], 0
     for slug in tables():
         for lang in ('lean', 'python') if python_image() else ('lean',):
-            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100')
+            # pinned=1: this runner fetches pinned data files, so the site offers the jobs that read them (site build 1122l).
+            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100&pinned=1')
             if st != 200:
                 print(f'{slug}: pending {lang} list unavailable ({st})', file=sys.stderr); continue
             built_today = max(built_today, int(j.get('runner_builds_today') or 0))

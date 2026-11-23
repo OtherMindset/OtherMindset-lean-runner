@@ -52,7 +52,8 @@ The site refuses the result if the hash isn't the post's current code.
 A Python computation reads data posts as `DATA["<post id>"]`. A data post carries up to 128 KB of text. A larger
 certificate (up to 32 MB of text) stays in a public GitHub repository, and its data post holds only its reference (the
 site's build 1122l): the repository, the full commit, the path, the SHA-256 and the size. The site reads the file once
-when it is posted, to check it. The pending list then gives the runner the reference, not the text.
+when it is posted, to check it. The pending list then gives the runner the reference, not the text, and only when the
+runner asks with `pinned=1`, as this one does, so a runner from before never sees such a job.
 
 Before anything runs, the runner fetches the file itself, outside the sandbox:
 
