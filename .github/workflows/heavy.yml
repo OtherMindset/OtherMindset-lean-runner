@@ -1,0 +1,83 @@
+name: heavy-runner
+
+# The heavy lane (site build 1122m): computations posted with "lane": "heavy" (Python, C and C++ too big for the hourly
+# runner), within each table's allowance of jobs and minutes a day, which the site keeps. Every two hours while the
+# repository variable RUNNER_HEAVY_LIVE is "true", and by hand at any time (Actions -> heavy-runner -> Run workflow),
+# where "dry run" (the default) shows what waits and claims nothing.
+on:
+  schedule:
+    - cron: '47 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: show what waits, claim and post nothing'
+        type: boolean
+        default: true
+
+concurrency:
+  group: heavy-runner
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SITE: https://othermindset.com
+  # The heavy limits. A GitHub-hosted runner for a private repository has 2 CPUs and 8 GB; the job keeps the rest.
+  RUNNER_HEAVY_MEMORY: '6g'
+  RUNNER_HEAVY_CPUS: '2'
+  RUNNER_HEAVY_PARALLEL: '4'
+  RUNNER_HOST_LABEL: 'GitHub-hosted runner (ubuntu-24.04, private repository: 2 CPUs, 8 GB)'
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' || vars.RUNNER_HEAVY_LIVE == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      slots: ${{ steps.plan.outputs.slots }}
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        # Asks the site what can start now (claims nothing). The token only reads the queue here.
+        env:
+          RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
+        run: |
+          p=$(python3 runner/runner.py heavy-plan)
+          echo "$p"
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
+            echo 'slots=[]' >> "$GITHUB_OUTPUT"
+          else
+            echo "slots=$(echo "$p" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["slots"]))')" >> "$GITHUB_OUTPUT"
+          fi
+          echo "images=$(echo "$p" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["images"]))')" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    if: needs.plan.outputs.slots != '[]' && needs.plan.outputs.slots != ''
+    runs-on: ubuntu-24.04
+    # A job runs at most 5 hours (300 minutes) after its images are built; GitHub stops a hosted job at 6 hours.
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(needs.plan.outputs.slots) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build images
+        run: |
+          set -euo pipefail
+          for key in $(echo "${{ needs.plan.outputs.images }}" | tr ',' ' '); do
+            tag=$(python3 -c "import json; print(json.load(open('images.json'))['$key']['image'])")
+            file=$(python3 -c "import json; print(json.load(open('images.json'))['$key']['dockerfile'])")
+            docker build -f "$file" -t "$tag" .
+            echo "$key: $(docker image inspect --format '{{.Id}}' "$tag")"
+          done
+          docker builder prune -af > /dev/null
+          nproc; free -g; df -h /
+      # The token is in this step only. It claims one job, which runs in containers with no network and no token.
+      - name: Claim, run and post one heavy job
+        env:
+          RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
+        run: python3 runner/runner.py heavy

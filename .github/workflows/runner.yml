@@ -91,6 +91,8 @@ jobs:
             lang=$(python3 -c "import json; print(json.load(open('images.json'))['$key'].get('language', 'lean'))")
             if [ "$lang" = "python" ]; then
               docker run --rm --network none "$tag" python3 --version
+            elif [ "$lang" = "c" ]; then
+              docker run --rm --network none "$tag" cat /opt/runner/versions.json
             else
               docker run --rm --network none "$tag" cat /opt/runner/lean_version
             fi

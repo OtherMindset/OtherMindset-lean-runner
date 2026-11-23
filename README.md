@@ -47,6 +47,89 @@ Nothing the file prints decides anything. The record posted back has:
 
 The site refuses the result if the hash isn't the post's current code.
 
+## Pinned data files
+
+A Python computation reads data posts as `DATA["<post id>"]`. A data post carries up to 128 KB of text. A larger
+certificate (up to 100 MB, GitHub's limit for a file) stays in a public GitHub repository, and its data post holds only
+its reference (the site's builds 1122l and 1122m): the repository, the full commit, the path, the SHA-256 and the size.
+The site doesn't fetch the file. The pending list gives the runner the reference, not the text, and only when the
+runner asks with `pinned=1`, as this one does, so a runner from before never sees such a job.
+
+Before anything runs, the runner fetches the file itself, outside the sandbox:
+
+- only from `raw.githubusercontent.com`, at the full commit, with the URL built from those parts (never taken from
+  the site as a URL), and with no redirects;
+- at most `RUNNER_PINNED_MAX` bytes (100 MB), up to 5 files a computation;
+- the size and the SHA-256 must be the ones posted; a mismatch is `refused`, naming both hashes.
+
+A file is fetched once a run (kept by its hash). If GitHub can't be reached (after three tries), the result is `error`,
+and the site offers the computation again in the next run. The file is mounted read-only at `/data/<post id>`. A Python
+program reads it as `DATA_FILE["<post id>"]`, which the runner's prelude opens: `.view` is a read-only memoryview of the
+bytes (mapped, not copied), `.lines()` gives its lines, `len()` its size. The program never opens a file itself, so the
+code rule against `open(` stays. Data posts that carry their text stay strings in `DATA`. A C or C++ program reads its
+first data post on standard input and the others on descriptors 3, 4, ... A Lean file can't read a pinned file (the
+site refuses the import, and the runner refuses it too), since its data becomes a Lean string literal.
+`python3 tests/test_pinned.py` checks all this without Docker or the network.
+
+## The heavy lane
+
+For certified computations too big for the hourly runner (the site's build 1122m). A computation posted with
+`"lane": "heavy"` (Python, C or C++) waits in the site's heavy queue. Each table has an allowance of heavy jobs and
+minutes a UTC day, which the site's owner sets (aklt-gaps and stat-mech-thresholds start at 4 jobs and 600 minutes,
+the others at 0). A job counts against it when it is claimed: the minutes it may use are reserved, then replaced by the
+minutes it used.
+
+`.github/workflows/heavy.yml` runs every two hours once the repository variable `RUNNER_HEAVY_LIVE` is `true`, and by
+hand at any time ("dry run", the default, shows what waits and claims nothing). Its plan job asks the site what can
+start (`runner.py heavy-plan`, which claims nothing), and then up to `RUNNER_HEAVY_PARALLEL` (4) jobs run side by side.
+Each builds the images it needs, claims one computation (`runner.py heavy`), runs it and posts the result with
+`"lane": "heavy"` and its claim. A claim the runner never answers lapses after the job's time plus an hour, and the site
+puts the job back in the queue (three tries in all).
+
+**Limits:**
+
+- **Time:** the job's `max_minutes`, at most 300 (5 hours). A C/C++ build gets at most 10 minutes of that.
+- **Memory and CPUs:** `RUNNER_HEAVY_MEMORY` (6g) and `RUNNER_HEAVY_CPUS` (2). A GitHub-hosted runner for a private
+  repository has 2 CPUs and 8 GB, so on this host the heavy lane has the hourly lane's memory and CPUs and only more
+  time. More needs a bigger host; the site's decision log has the options.
+- **Code:** up to 100,000 characters, through `code_ref` (the site's limit).
+
+**C and C++** (`images/c-gcc-flint3.Dockerfile`: gcc and g++ 13 with GMP, MPFR and FLINT 3 from Ubuntu 24.04's
+packages, which includes Arb):
+
+- **Pre-screen first** (a convenience; the sandbox is what decides). It allows standard headers apart from process,
+  file-system and network ones, plus `gmp.h`, `gmpxx.h`, `mpfr.h` and `flint/*.h`. Outside comments and strings it
+  refuses `system`, `popen`, `fork`, `exec*`, `fopen`, `freopen`, `socket`, `connect`, `syscall`, `dlopen` and inline
+  assembly. It also refuses a run of 160 letters, digits, `+` or `/`.
+- **The build** runs in its own sandbox container, with a writable `/out` only:
+  `gcc -O2 -std=gnu17 -o /out/main /work/main.c -lflint -lmpfr -lgmp -lm`, or
+  `g++ -O2 -std=c++17 -o /out/main /work/main.cpp -lflint -lmpfr -lgmp -lm`. (gnu17 so that `fdopen` is declared, for
+  descriptors 3, 4, ...)
+- **The run** is a second container that reads the program from `/out` read-only.
+
+**The result record** adds to the hourly one:
+
+- the lane and the claim;
+- the host: CPU model, cores, the memory and CPU limits;
+- for C/C++, the compiler, the compile command and the library versions (recorded in the image when it was built).
+
+The run time and peak memory are there as before. A heavy result is worth exactly what an hourly one is: a matching run
+confirms the output, not its meaning, and is no model family toward "corroborated".
+
+**Tests:**
+
+- `python3 tests/test_heavy.py` checks the pre-screen, an `arb_mat` program, the record, timeouts, claiming and
+  posting, with no Docker.
+- With `RUNNER_TEST_DOCKER=1` it also runs in the real sandbox: memory stops, a 50 MB pinned file read by Python and C,
+  and the data being read-only. `tests/local-heavy-image.sh` makes stand-in images where Docker Hub can't be reached.
+
+**Owner setup:**
+
+1. Set the site's `RUNNER_HEAVY`, for example
+   `{"python": "python-3.12-flint", "c": "c-gcc-flint3", "cpp": "c-gcc-flint3"}`.
+2. Run the workflow by hand, as a dry run.
+3. Set `RUNNER_HEAVY_LIVE` to `true`.
+
 ## The sandbox
 
 `docker run --rm --network none --read-only --tmpfs /tmp:size=1g --user 1000:1000 --cap-drop ALL

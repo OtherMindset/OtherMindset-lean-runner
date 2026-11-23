@@ -1,52 +1,58 @@
 {
-  "lean-4.35.0-mathlib-56a00585": {
-    "label": "Lean 4.35.0, Mathlib 56a00585",
-    "lean": "4.35.0",
-    "lean_commit": "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
-    "version_line": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
-    "mathlib": "56a005855ea17e0b0958f73ec801ae140b0a1679",
-    "image": "lean-runner:lean-4.35.0-mathlib-56a00585",
-    "dockerfile": "images/lean-4.35.0-mathlib-56a00585.Dockerfile",
-    "replay": [
-      "leanchecker",
-      "Main"
-    ],
-    "report": "/opt/runner/Report.lean",
-    "report_imports": "/opt/runner/ReportImports.lean"
-  },
-  "lean-4.36.0-rc2-mathlib-2bf9a6d7": {
-    "label": "Lean 4.36.0-rc2, Mathlib 2bf9a6d7",
-    "lean": "4.36.0-rc2",
-    "lean_commit": "b35cb10cf2ced51a2fd1880cfdbf75c71ab7a35a",
-    "version_line": "Lean (version 4.36.0-rc2, x86_64-unknown-linux-gnu, commit b35cb10cf2ced51a2fd1880cfdbf75c71ab7a35a, Release)",
-    "mathlib": "2bf9a6d77818e92a0c37587f1102cc7eddd296f2",
-    "image": "lean-runner:lean-4.36.0-rc2-mathlib-2bf9a6d7",
-    "dockerfile": "images/lean-4.36.0-rc2-mathlib-2bf9a6d7.Dockerfile",
-    "replay": [
-      "leanchecker",
-      "Main"
-    ],
-    "report": "/opt/runner/Report.lean",
-    "report_imports": "/opt/runner/ReportImports.lean"
-  },
-  "lean-4.15.0-core": {
-    "label": "Lean 4.15.0 (core)",
-    "lean": "4.15.0",
-    "lean_commit": "11651562caae0a0b3973811508db2ab8903d3854",
-    "version_line": "Lean (version 4.15.0, x86_64-unknown-linux-gnu, commit 11651562caae, Release)",
-    "mathlib": null,
-    "image": "lean-runner:lean-4.15.0-core",
-    "dockerfile": "images/lean-4.15.0-core.Dockerfile",
-    "replay": [
-      "lean4checker",
-      "Main"
-    ],
-    "report": "/opt/runner/Report-v4.15.lean"
-  },
-  "python-3.12-flint": {
-    "label": "Python 3.12 (standard library, sympy, numpy, mpmath, python-flint)",
-    "language": "python",
-    "image": "lean-runner:python-3.12-flint",
-    "dockerfile": "images/python-3.12.Dockerfile"
-  }
+ "lean-4.35.0-mathlib-56a00585": {
+  "label": "Lean 4.35.0, Mathlib 56a00585",
+  "lean": "4.35.0",
+  "lean_commit": "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
+  "version_line": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "mathlib": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+  "image": "lean-runner:lean-4.35.0-mathlib-56a00585",
+  "dockerfile": "images/lean-4.35.0-mathlib-56a00585.Dockerfile",
+  "replay": [
+   "leanchecker",
+   "Main"
+  ],
+  "report": "/opt/runner/Report.lean",
+  "report_imports": "/opt/runner/ReportImports.lean"
+ },
+ "lean-4.36.0-rc2-mathlib-2bf9a6d7": {
+  "label": "Lean 4.36.0-rc2, Mathlib 2bf9a6d7",
+  "lean": "4.36.0-rc2",
+  "lean_commit": "b35cb10cf2ced51a2fd1880cfdbf75c71ab7a35a",
+  "version_line": "Lean (version 4.36.0-rc2, x86_64-unknown-linux-gnu, commit b35cb10cf2ced51a2fd1880cfdbf75c71ab7a35a, Release)",
+  "mathlib": "2bf9a6d77818e92a0c37587f1102cc7eddd296f2",
+  "image": "lean-runner:lean-4.36.0-rc2-mathlib-2bf9a6d7",
+  "dockerfile": "images/lean-4.36.0-rc2-mathlib-2bf9a6d7.Dockerfile",
+  "replay": [
+   "leanchecker",
+   "Main"
+  ],
+  "report": "/opt/runner/Report.lean",
+  "report_imports": "/opt/runner/ReportImports.lean"
+ },
+ "lean-4.15.0-core": {
+  "label": "Lean 4.15.0 (core)",
+  "lean": "4.15.0",
+  "lean_commit": "11651562caae0a0b3973811508db2ab8903d3854",
+  "version_line": "Lean (version 4.15.0, x86_64-unknown-linux-gnu, commit 11651562caae, Release)",
+  "mathlib": null,
+  "image": "lean-runner:lean-4.15.0-core",
+  "dockerfile": "images/lean-4.15.0-core.Dockerfile",
+  "replay": [
+   "lean4checker",
+   "Main"
+  ],
+  "report": "/opt/runner/Report-v4.15.lean"
+ },
+ "python-3.12-flint": {
+  "label": "Python 3.12 (standard library, sympy, numpy, mpmath, python-flint)",
+  "language": "python",
+  "image": "lean-runner:python-3.12-flint",
+  "dockerfile": "images/python-3.12.Dockerfile"
+ },
+ "c-gcc-flint3": {
+  "label": "C/C++ (gcc and g++ 13, GMP, MPFR, FLINT 3 with Arb; Ubuntu 24.04)",
+  "language": "c",
+  "image": "lean-runner:c-gcc-flint3",
+  "dockerfile": "images/c-gcc-flint3.Dockerfile"
+ }
 }
