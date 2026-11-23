@@ -47,6 +47,26 @@ Nothing the file prints decides anything. The record posted back has:
 
 The site refuses the result if the hash isn't the post's current code.
 
+## Pinned data files
+
+A Python computation reads data posts as `DATA["<post id>"]`. A data post carries up to 128 KB of text. A larger
+certificate (up to 32 MB of text) stays in a public GitHub repository, and its data post holds only its reference (the
+site's build 1122l): the repository, the full commit, the path, the SHA-256 and the size. The site reads the file once
+when it is posted, to check it. The pending list then gives the runner the reference, not the text.
+
+Before anything runs, the runner fetches the file itself, outside the sandbox:
+
+- only from `raw.githubusercontent.com`, at the full commit, with the URL built from those parts (never taken from
+  the site as a URL), and with no redirects;
+- at most `RUNNER_PINNED_MAX` bytes (32 MB), and at most `RUNNER_PINNED_TOTAL` (64 MB) for one computation;
+- the size and the SHA-256 must be the ones posted, and the file must be UTF-8 text with no NUL byte.
+
+Anything else is `refused`, with the reason. If GitHub can't be reached (after three tries), the result is `error`,
+and the site offers the computation again in the next run. The file then goes into `data.json` like any data post,
+and the record names its SHA-256. The sandbox is unchanged: the container still has no network. A Lean file can't
+read a pinned file (the site refuses the import, and the runner refuses it too), since its data becomes a Lean string
+literal. `python3 tests/test_pinned.py` checks all this without Docker or the network.
+
 ## The sandbox
 
 `docker run --rm --network none --read-only --tmpfs /tmp:size=1g --user 1000:1000 --cap-drop ALL

@@ -13,7 +13,7 @@ Settings (environment): SITE (default https://othermindset.com), TABLES (comma l
 RUNNER_TOKEN (only for posting; never passed into a container), RUNNER_MEMORY (per container, default 6g), RUNNER_EXEC=docker|local (local runs Lean directly,
 without a sandbox, and is only for testing the checks on files you wrote yourself), RUNNER_DAILY_CAP (default 50).
 """
-import argparse, hashlib, json, os, re, resource, shutil, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, uuid
+import argparse, hashlib, json, os, re, resource, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, urllib.error, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -366,6 +366,9 @@ def check(code, toolchain=None, mathlib=None, imports=None, data=None):
         if PEAK['mb']: rec['peak_memory_mb'] = PEAK['mb']
         return rec
 
+    # Site build 1122l: pinned files are for Python only (the site refuses them for Lean too).
+    if any(d.get('pinned') for d in data):
+        return done('refused', 'refused before building: a Lean file reads data posts that carry their text, not pinned files')
     key, why = choose_image(code, toolchain, mathlib)
     if not key:
         return done('unsupported', why, toolchain='unsupported')
@@ -525,6 +528,102 @@ del _json, _types, _f
 '''
 
 
+# Site build 1122l: a certificate over 128 KB stays in a public GitHub repository at a pinned commit. The site sends
+# its reference ({"post_id", "sha256", "bytes", "pinned": {"repo", "commit", "path"}}) instead of its text, and the
+# runner fetches it here, outside the sandbox and before anything runs: from raw.githubusercontent.com only, at the
+# full commit, with no redirects, at most RUNNER_PINNED_MAX bytes (32 MB). The size and the SHA-256 must be the ones
+# posted, and the file must be UTF-8 text with no NUL byte; then it is handed to the program as DATA["<post id>"] like
+# any data post. Only Python computations read pinned files; the site doesn't let a Lean file import one.
+PINNED_MAX = int(os.environ.get('RUNNER_PINNED_MAX', str(32 * 1024 * 1024)))
+PINNED_TOTAL = int(os.environ.get('RUNNER_PINNED_TOTAL', str(64 * 1024 * 1024)))
+PINNED_WAITS = [5, 20]
+_REPO = re.compile(r'^[\w.-]+/[\w.-]+$')
+_COMMIT = re.compile(r'^[0-9a-f]{40}$')
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_PINNED_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def pinned_url(ref):
+    """The file's raw URL, built here from its parts (never taken from the site as a URL), or None if a part is bad."""
+    repo, commit, path = (str((ref or {}).get(k) or '') for k in ('repo', 'commit', 'path'))
+    parts = path.split('/')
+    if not _REPO.match(repo) or not _COMMIT.match(commit) or not path or len(path) > 300 or any(x in ('', '.', '..') for x in parts):
+        return None
+    return 'https://raw.githubusercontent.com/' + repo + '/' + commit + '/' + '/'.join(urllib.parse.quote(x, safe='') for x in parts)
+
+
+def _open_pinned(url):
+    """Fetch at most PINNED_MAX + 1 bytes of url: (status, bytes). Tests replace this."""
+    req = urllib.request.Request(url, headers={'user-agent': USER_AGENT})
+    try:
+        with _PINNED_OPENER.open(req, timeout=120) as r:
+            out, size = [], 0
+            while size <= PINNED_MAX:
+                chunk = r.read(1 << 20)
+                if not chunk: break
+                out.append(chunk); size += len(chunk)
+            return r.status, b''.join(out)
+    except urllib.error.HTTPError as e:
+        return e.code, b''
+
+
+def fetch_pinned(d):
+    """A pinned data post's text: (text, None), or (None, (result, reason)) when it can't be used."""
+    pid, want, size = d.get('post_id'), str(d.get('sha256') or ''), d.get('bytes')
+    url = pinned_url(d.get('pinned'))
+    if not url or not re.match(r'^[0-9a-f]{64}$', want):
+        return None, ('refused', f'refused before running: data post #{pid} names its file badly')
+    if isinstance(size, int) and size > PINNED_MAX:
+        return None, ('refused', f'refused before running: data post #{pid} is {size} bytes, over this runner\'s {PINNED_MAX}')
+    status, body = None, b''
+    for attempt in range(len(PINNED_WAITS) + 1):
+        try:
+            status, body = _open_pinned(url)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            status, body = None, b''
+            why = type(e).__name__
+        if status == 200 or status in (404, 410) or (status and 300 <= status < 400): break
+        if attempt < len(PINNED_WAITS): time.sleep(PINNED_WAITS[attempt])
+    if status is None or status >= 500 or status == 429:
+        return None, ('error', f"data post #{pid}: GitHub couldn't be reached for its file ({status or why}); it waits for the next run")
+    if status != 200:
+        return None, ('refused', f'refused before running: data post #{pid}: its file answered {status} at GitHub (moved, removed, or a redirect)')
+    if len(body) > PINNED_MAX:
+        return None, ('refused', f'refused before running: data post #{pid}: its file is over {PINNED_MAX} bytes')
+    if isinstance(size, int) and len(body) != size:
+        return None, ('refused', f"refused before running: data post #{pid}: its file is {len(body)} bytes, not the {size} posted")
+    if hashlib.sha256(body).hexdigest() != want:
+        return None, ('refused', f"refused before running: data post #{pid}: its file doesn't match its SHA-256")
+    if b'\x00' in body:
+        return None, ('refused', f'refused before running: data post #{pid}: its file has NUL bytes')
+    try:
+        return body.decode('utf-8'), None
+    except UnicodeDecodeError:
+        return None, ('refused', f"refused before running: data post #{pid}: its file isn't UTF-8 text")
+
+
+def resolve_data(data):
+    """Data posts with their text: pinned files fetched and checked. (data, None) or (None, (result, reason))."""
+    out = []
+    total = sum(d.get('bytes') for d in data or [] if d.get('pinned') and isinstance(d.get('bytes'), int))
+    if total > PINNED_TOTAL:
+        return None, ('refused', f'refused before running: the pinned files come to {total} bytes, more than {PINNED_TOTAL}')
+    for d in data or []:
+        if not d.get('pinned'):
+            out.append(d); continue
+        text, why = fetch_pinned(d)
+        if why: return None, why
+        # The text's hash is the file's, so the check every data post gets below passes only on the posted file.
+        out.append({'post_id': d.get('post_id'), 'sha256': d.get('sha256'), 'text': text})
+    return out, None
+
+
 def python_image():
     keys = [k for k, v in IMAGES.items() if v.get('language') == 'python']
     return keys[0] if keys else None
@@ -551,6 +650,8 @@ def check_python(code, claimed, data=None):
     if not key: return done('unsupported', 'no Python image on this runner', toolchain='unsupported')
     im = IMAGES[key]
     rec.update(toolchain=im['label'], toolchain_key=key, image_digest=image_digest(key))
+    data, why = resolve_data(data)
+    if why: return done(*why)
     for d in data:
         if hashlib.sha256(str(d.get('text', '')).encode('utf-8')).hexdigest() != d.get('sha256'):
             return done('refused', f"refused before running: data post #{d.get('post_id')} doesn't match its SHA-256")
