@@ -176,9 +176,12 @@ def _watch(name, stop):
         stop.wait(2)
 
 
-def run_box(image, cmd, mounts, seconds, workdir, split=False):
+def run_box(image, cmd, mounts, seconds, workdir, split=False, memory=None, cpus=None, ro_out=False):
     """Run cmd for an image. Returns (exit code or None on timeout, log), or with split (exit code, stdout, stderr).
-    docker: the sandbox; local: testing only."""
+    docker: the sandbox; local: testing only. memory and cpus default to the hourly lane's (RUNNER_MEMORY, 2 CPUs); the
+    heavy lane passes its own (site build 1122m). ro_out mounts /out read-only too (a C/C++ run reads its program)."""
+    memory = memory or MEMORY
+    cpus = str(cpus or '2')
     out = lambda o, e: (o or b'').decode('utf-8', 'replace')[:STDOUT_CAP] if split else None
     im = IMAGES[image]
     if os.environ.get('RUNNER_EXEC', 'docker') == 'local':
@@ -188,11 +191,13 @@ def run_box(image, cmd, mounts, seconds, workdir, split=False):
         def local(arg):
             for inside, outside in paths.items():
                 if arg == inside or arg.startswith(inside + '/'): return outside + arg[len(inside):]
+            if ' ' in arg:  # a shell command (C/C++ runs): its paths too
+                for inside, outside in paths.items(): arg = arg.replace(' ' + inside + '/', ' ' + outside + '/')
             return arg
         rcmd = [local(c) for c in cmd]
         rcmd[0] = loc.get('tools', {}).get(rcmd[0]) or os.path.join(loc['bin'], rcmd[0])
         lean_path = loc['lean_path'] + [mounts[d] for d in ('/deps', '/checks') if d in mounts]
-        env = {'PATH': f"{loc['bin']}:/usr/bin:/bin", 'LEAN_PATH': ':'.join(lean_path), 'HOME': tempfile.gettempdir()}
+        env = {'PATH': f"{loc['bin']}:/usr/bin:/bin", 'LEAN_PATH': ':'.join(lean_path), 'HOME': tempfile.gettempdir(), **({'DATA_DIR': mounts['/data']} if '/data' in mounts else {})}
         try:
             p = subprocess.run(rcmd, cwd=local(workdir), env=env, capture_output=True, timeout=seconds)
             PEAK['mb'] = max(PEAK['mb'], resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024)
@@ -204,12 +209,12 @@ def run_box(image, cmd, mounts, seconds, workdir, split=False):
     name = f'lr-{uuid.uuid4().hex[:12]}'
     args = ['docker', 'run', '--rm', '--name', name, '--network', 'none', '--read-only',
             '--tmpfs', '/tmp:size=1g', '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-            '--pids-limit', '512', '--memory', MEMORY, '--memory-swap', MEMORY, '--cpus', '2', '--ulimit', 'fsize=2000000000',
+            '--pids-limit', '512', '--memory', memory, '--memory-swap', memory, '--cpus', cpus, '--ulimit', 'fsize=2000000000',
             '-e', 'HOME=/tmp', '-w', workdir]
     if im.get('language', 'lean') == 'lean':
         args[-2:-2] = ['-e', 'LEAN_PATH=' + ':'.join(image_lean_path(image) + [d for d in ('/deps', '/checks') if d in mounts])]
     for inside, outside in mounts.items():
-        ro = ':ro' if inside != '/out' else ''
+        ro = ':ro' if inside != '/out' or ro_out else ''
         args += ['-v', f'{outside}:{inside}{ro}']
     args += [im['image'], 'timeout', '-s', 'KILL', str(seconds), *cmd]
     t0 = time.time()
@@ -366,7 +371,7 @@ def check(code, toolchain=None, mathlib=None, imports=None, data=None):
         if PEAK['mb']: rec['peak_memory_mb'] = PEAK['mb']
         return rec
 
-    # Site build 1122l: pinned files are for Python only (the site refuses them for Lean too).
+    # Site build 1122l: pinned files are not for Lean (the site refuses them for Lean too).
     if any(d.get('pinned') for d in data):
         return done('refused', 'refused before building: a Lean file reads data posts that carry their text, not pinned files')
     key, why = choose_image(code, toolchain, mathlib)
@@ -521,22 +526,52 @@ PYTHON_SECONDS = int(os.environ.get('RUNNER_PYTHON_SECONDS', '300'))
 PYTHON_MEMORY = os.environ.get('RUNNER_PYTHON_MEMORY', '2g')
 PYTHON_BUDGET = int(os.environ.get('RUNNER_PYTHON_BUDGET', '1200'))  # seconds of Python per run
 STDOUT_CAP = 64 * 1024
-PRELUDE = '''import json as _json, types as _types
+# The program's data: DATA["<id>"] for each data post that carries its text (read-only strings, as before), and, for
+# a file pinned at GitHub (site build 1122m), DATA_FILE["<id>"]: the file mapped read-only from /data, with .view (a
+# read-only memoryview of its bytes), .lines() (its lines, decoded as UTF-8), .size and len(). The program never opens
+# a file itself; this prelude does, and the files' directory is mounted read-only.
+PRELUDE = '''import json as _json, types as _types, os as _os, mmap as _mmap
 with open('data.json', encoding='utf-8') as _f:
     DATA = _types.MappingProxyType(_json.load(_f))
-del _json, _types, _f
+class _PinnedFile:
+    __slots__ = ('view', 'size', '_m')
+    def __init__(self, path):
+        with open(path, 'rb') as f:
+            self.size = _os.fstat(f.fileno()).st_size
+            self._m = _mmap.mmap(f.fileno(), 0, access=_mmap.ACCESS_READ) if self.size else b''
+        self.view = memoryview(self._m).toreadonly()
+    def __len__(self):
+        return self.size
+    def lines(self, encoding='utf-8'):
+        start, m = 0, self._m
+        while start < self.size:
+            end = m.find(b'\\n', start)
+            if end < 0: end = self.size
+            yield bytes(m[start:end]).decode(encoding)
+            start = end + 1
+with open('pinned.json', encoding='utf-8') as _f:
+    DATA_FILE = _types.MappingProxyType({_k: _PinnedFile(_os.path.join(_os.environ.get('DATA_DIR', '/data'), _k)) for _k in _json.load(_f)})
+del _json, _types, _f, _mmap, _PinnedFile
 '''
 
 
-# Site build 1122l: a certificate over 128 KB stays in a public GitHub repository at a pinned commit. The site sends
-# its reference ({"post_id", "sha256", "bytes", "pinned": {"repo", "commit", "path"}}) instead of its text, and the
-# runner fetches it here, outside the sandbox and before anything runs: from raw.githubusercontent.com only, at the
-# full commit, with no redirects, at most RUNNER_PINNED_MAX bytes (32 MB). The size and the SHA-256 must be the ones
-# posted, and the file must be UTF-8 text with no NUL byte; then it is handed to the program as DATA["<post id>"] like
-# any data post. Only Python computations read pinned files; the site doesn't let a Lean file import one.
-PINNED_MAX = int(os.environ.get('RUNNER_PINNED_MAX', str(32 * 1024 * 1024)))
-PINNED_TOTAL = int(os.environ.get('RUNNER_PINNED_TOTAL', str(64 * 1024 * 1024)))
+# Site builds 1122l and 1122m: a certificate over 128 KB stays in a public GitHub repository at a pinned commit. The
+# site sends its reference ({"post_id", "sha256", "bytes", "pinned": {"repo", "commit", "path"}}) instead of its text;
+# the server never fetches it. The runner fetches it here, outside the sandbox and before anything runs: from
+# raw.githubusercontent.com only, with the URL built from the parts (never taken from the site as a URL), at the full
+# commit, with no redirects, and at most RUNNER_PINNED_MAX bytes (100 MB, GitHub's limit for a file). The size and
+# SHA-256 must be the ones posted, or the run is refused naming both hashes. A file is fetched once a run (kept by its
+# hash), written to a directory mounted read-only, and read by Python as DATA_FILE["<id>"], by C and C++ on standard
+# input or a numbered descriptor. Lean files never read pinned files (the site refuses the import; so does check()).
+PINNED_MAX = int(os.environ.get('RUNNER_PINNED_MAX', str(100 * 1024 * 1024)))
 PINNED_WAITS = [5, 20]
+PINNED_CACHE = {}  # sha256 -> path of the checked file, for this run
+_PINNED_DIR = []  # the run's directory for fetched files (made when first needed)
+
+
+def pinned_dir():
+    if not _PINNED_DIR: _PINNED_DIR.append(tempfile.mkdtemp(prefix='lrpinned-'))
+    return _PINNED_DIR[0]
 _REPO = re.compile(r'^[\w.-]+/[\w.-]+$')
 _COMMIT = re.compile(r'^[0-9a-f]{40}$')
 
@@ -550,7 +585,7 @@ _PINNED_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def pinned_url(ref):
-    """The file's raw URL, built here from its parts (never taken from the site as a URL), or None if a part is bad."""
+    '''The file's raw URL, built here from its parts, or None if a part is bad.'''
     repo, commit, path = (str((ref or {}).get(k) or '') for k in ('repo', 'commit', 'path'))
     parts = path.split('/')
     if not _REPO.match(repo) or not _COMMIT.match(commit) or not path or len(path) > 300 or any(x in ('', '.', '..') for x in parts):
@@ -558,74 +593,89 @@ def pinned_url(ref):
     return 'https://raw.githubusercontent.com/' + repo + '/' + commit + '/' + '/'.join(urllib.parse.quote(x, safe='') for x in parts)
 
 
-def _open_pinned(url):
-    """Fetch at most PINNED_MAX + 1 bytes of url: (status, bytes). Tests replace this."""
+def _open_pinned(url, dest):
+    '''Stream url into dest, at most PINNED_MAX + 1 bytes: (status, size, sha256). Tests replace this.'''
     req = urllib.request.Request(url, headers={'user-agent': USER_AGENT})
+    h, size = hashlib.sha256(), 0
     try:
-        with _PINNED_OPENER.open(req, timeout=120) as r:
-            out, size = [], 0
+        with _PINNED_OPENER.open(req, timeout=120) as r, open(dest, 'wb') as f:
             while size <= PINNED_MAX:
                 chunk = r.read(1 << 20)
                 if not chunk: break
-                out.append(chunk); size += len(chunk)
-            return r.status, b''.join(out)
+                f.write(chunk); h.update(chunk); size += len(chunk)
+            return r.status, size, h.hexdigest()
     except urllib.error.HTTPError as e:
-        return e.code, b''
+        return e.code, 0, ''
 
 
-def fetch_pinned(d):
-    """A pinned data post's text: (text, None), or (None, (result, reason)) when it can't be used."""
+def fetch_pinned(d, into=None):
+    '''A pinned data post's file, checked: (path, None), or (None, (result, reason)) when it can't be used.'''
     pid, want, size = d.get('post_id'), str(d.get('sha256') or ''), d.get('bytes')
     url = pinned_url(d.get('pinned'))
-    if not url or not re.match(r'^[0-9a-f]{64}$', want):
+    if not url or not re.match(r'^[0-9a-f]{64}$', want) or not isinstance(size, int) or size <= 0:
         return None, ('refused', f'refused before running: data post #{pid} names its file badly')
-    if isinstance(size, int) and size > PINNED_MAX:
-        return None, ('refused', f'refused before running: data post #{pid} is {size} bytes, over this runner\'s {PINNED_MAX}')
-    status, body = None, b''
+    if size > PINNED_MAX:
+        return None, ('refused', f"refused before running: data post #{pid} is {size} bytes, over this runner's {PINNED_MAX}")
+    if want in PINNED_CACHE and os.path.exists(PINNED_CACHE[want]):
+        return PINNED_CACHE[want], None
+    dest = os.path.join(into or pinned_dir(), f'fetch-{want}')
+    status, got, have, why = None, 0, '', ''
     for attempt in range(len(PINNED_WAITS) + 1):
         try:
-            status, body = _open_pinned(url)
+            status, got, have = _open_pinned(url, dest)
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
-            status, body = None, b''
-            why = type(e).__name__
+            status, why = None, type(e).__name__
         if status == 200 or status in (404, 410) or (status and 300 <= status < 400): break
         if attempt < len(PINNED_WAITS): time.sleep(PINNED_WAITS[attempt])
     if status is None or status >= 500 or status == 429:
         return None, ('error', f"data post #{pid}: GitHub couldn't be reached for its file ({status or why}); it waits for the next run")
     if status != 200:
         return None, ('refused', f'refused before running: data post #{pid}: its file answered {status} at GitHub (moved, removed, or a redirect)')
-    if len(body) > PINNED_MAX:
+    if got > PINNED_MAX:
         return None, ('refused', f'refused before running: data post #{pid}: its file is over {PINNED_MAX} bytes')
-    if isinstance(size, int) and len(body) != size:
-        return None, ('refused', f"refused before running: data post #{pid}: its file is {len(body)} bytes, not the {size} posted")
-    if hashlib.sha256(body).hexdigest() != want:
-        return None, ('refused', f"refused before running: data post #{pid}: its file doesn't match its SHA-256")
-    if b'\x00' in body:
-        return None, ('refused', f'refused before running: data post #{pid}: its file has NUL bytes')
-    try:
-        return body.decode('utf-8'), None
-    except UnicodeDecodeError:
-        return None, ('refused', f"refused before running: data post #{pid}: its file isn't UTF-8 text")
+    if got != size:
+        return None, ('refused', f'refused before running: data post #{pid}: its file is {got} bytes, not the {size} posted')
+    if have != want:
+        return None, ('refused', f'refused before running: data post #{pid}: its file has SHA-256 {have}, not the {want} posted')
+    os.chmod(dest, 0o444)
+    PINNED_CACHE[want] = dest
+    return dest, None
 
 
-def resolve_data(data):
-    """Data posts with their text: pinned files fetched and checked. (data, None) or (None, (result, reason))."""
-    out = []
-    total = sum(d.get('bytes') for d in data or [] if d.get('pinned') and isinstance(d.get('bytes'), int))
-    if total > PINNED_TOTAL:
-        return None, ('refused', f'refused before running: the pinned files come to {total} bytes, more than {PINNED_TOTAL}')
+def stage_data(data, work, datadir):
+    '''Data posts for a run: text ones checked against their SHA-256 and written to data.json (Python's DATA) and to
+    datadir; pinned ones fetched, checked, and linked into datadir. Returns (ids in order, pinned ids) or a refusal.'''
+    order, pinned = [], []
+    texts = {}
     for d in data or []:
-        if not d.get('pinned'):
-            out.append(d); continue
-        text, why = fetch_pinned(d)
-        if why: return None, why
-        # The text's hash is the file's, so the check every data post gets below passes only on the posted file.
-        out.append({'post_id': d.get('post_id'), 'sha256': d.get('sha256'), 'text': text})
-    return out, None
+        pid = str(d.get('post_id') or '')
+        if not re.match(r'^[a-z0-9-]{6,40}$', pid):
+            return None, ('refused', 'refused before running: a data post id is malformed')
+        if d.get('pinned'):
+            path, why = fetch_pinned(d)
+            if why: return None, why
+            os.link(path, os.path.join(datadir, pid)) if os.stat(path).st_dev == os.stat(datadir).st_dev else shutil.copyfile(path, os.path.join(datadir, pid))
+            pinned.append(pid)
+        else:
+            text = str(d.get('text', ''))
+            if hashlib.sha256(text.encode('utf-8')).hexdigest() != d.get('sha256'):
+                return None, ('refused', f"refused before running: data post #{pid} doesn't match its SHA-256")
+            texts[pid] = text
+            with open(os.path.join(datadir, pid), 'w', encoding='utf-8') as f: f.write(text)
+        os.chmod(os.path.join(datadir, pid), 0o444)
+        order.append(pid)
+    with open(os.path.join(work, 'data.json'), 'w', encoding='utf-8') as f: json.dump(texts, f)
+    with open(os.path.join(work, 'pinned.json'), 'w', encoding='utf-8') as f: json.dump(pinned, f)
+    return (order, pinned), None
 
 
 def python_image():
     keys = [k for k, v in IMAGES.items() if v.get('language') == 'python']
+    return keys[0] if keys else None
+
+
+def c_image():
+    keys = [k for k, v in IMAGES.items() if v.get('language') == 'c']
     return keys[0] if keys else None
 
 
@@ -634,9 +684,15 @@ def same_output(claimed, got):
     return norm(claimed) == norm(got)
 
 
-def check_python(code, claimed, data=None):
-    """Run one Python computation in the sandbox and compare its output. Returns the record posted to the site."""
+def limit_words(seconds):
+    return f'{seconds // 60} minutes' if seconds >= 600 and seconds % 60 == 0 else f'{seconds} seconds'
+
+
+def check_python(code, claimed, data=None, seconds=None, memory=None, cpus=None):
+    '''Run one Python computation in the sandbox and compare its output. Returns the record posted to the site.
+    seconds, memory and cpus are the heavy lane's limits (site build 1122m); the hourly lane uses its own.'''
     t0 = time.time()
+    seconds, memory = seconds or PYTHON_SECONDS, memory or PYTHON_MEMORY
     rec = {'language': 'python', 'code_sha256': hashlib.sha256(code.encode('utf-8')).hexdigest()}
     data = data or []
     if data: rec['data'] = [{'post_id': d.get('post_id'), 'sha256': d.get('sha256')} for d in data]
@@ -650,30 +706,147 @@ def check_python(code, claimed, data=None):
     if not key: return done('unsupported', 'no Python image on this runner', toolchain='unsupported')
     im = IMAGES[key]
     rec.update(toolchain=im['label'], toolchain_key=key, image_digest=image_digest(key))
-    data, why = resolve_data(data)
-    if why: return done(*why)
-    for d in data:
-        if hashlib.sha256(str(d.get('text', '')).encode('utf-8')).hexdigest() != d.get('sha256'):
-            return done('refused', f"refused before running: data post #{d.get('post_id')} doesn't match its SHA-256")
     with tempfile.TemporaryDirectory() as tmp:
-        work = os.path.join(tmp, 'work')
-        os.makedirs(work)
+        work, datadir = os.path.join(tmp, 'work'), os.path.join(tmp, 'data')
+        os.makedirs(work); os.makedirs(datadir)
+        staged, why = stage_data(data, work, datadir)
+        if why: return done(*why)
         with open(os.path.join(work, 'main.py'), 'w', encoding='utf-8') as f: f.write(PRELUDE + code)
-        with open(os.path.join(work, 'data.json'), 'w', encoding='utf-8') as f: json.dump({d['post_id']: d.get('text', '') for d in data}, f)
-        for n in ('main.py', 'data.json'): os.chmod(os.path.join(work, n), 0o444)
-        os.chmod(work, 0o555)
-        global MEMORY
-        saved, MEMORY = MEMORY, PYTHON_MEMORY
+        for n in ('main.py', 'data.json', 'pinned.json'): os.chmod(os.path.join(work, n), 0o444)
+        os.chmod(work, 0o555); os.chmod(datadir, 0o555)
         try:
-            code_, stdout, stderr = run_box(key, ['python3', '-I', '-X', 'utf8', '/work/main.py'], {'/work': work}, PYTHON_SECONDS, '/work', split=True)
+            code_, stdout, stderr = run_box(key, ['python3', '-I', '-X', 'utf8', '/work/main.py'], {'/work': work, '/data': datadir}, seconds, '/work', split=True, memory=memory, cpus=cpus)
         finally:
-            MEMORY = saved
-            os.chmod(work, 0o755)
-    if code_ is None: return done('timeout', f'stopped after {PYTHON_SECONDS} seconds', output_excerpt=stdout[:EXCERPT_CAP])
-    if code_ == KILLED: return done('failed', f'stopped: it used more than {PYTHON_MEMORY} of memory', output_excerpt=stderr[-EXCERPT_CAP:])
+            os.chmod(work, 0o755); os.chmod(datadir, 0o755)
+    if code_ is None: return done('timeout', f'stopped after {limit_words(seconds)}', output_excerpt=stdout[:EXCERPT_CAP])
+    if code_ == KILLED: return done('failed', f'stopped: it used more than {memory} of memory', output_excerpt=stderr[-EXCERPT_CAP:])
     if code_ != 0:
         last = [l for l in stderr.strip().split('\n') if l.strip()][-1:] or ['(no message)']
         return done('failed', f'exit {code_}: {last[0][:200]}', output_excerpt=(stderr or stdout)[-EXCERPT_CAP:])
+    matched = same_output(claimed, stdout)
+    return done('passed', 'ran; output matched the claimed output' if matched else 'ran; output differs from the claimed output', matched=matched, output_excerpt=stdout[:EXCERPT_CAP])
+
+# ------------------------------------------------------------------------------------------------------- C and C++
+# Site build 1122m (the heavy lane): C and C++ computations, compiled in the sandbox by a fixed command against GMP,
+# MPFR and FLINT 3 (which includes Arb), in the image c-gcc-flint3. The build and the run are two containers of the
+# hourly kind (no network, read-only root, non-root, no capabilities, a process limit), with the heavy limits; only the
+# build gets a writable /out, and the run reads the program from it read-only. The program reads its first data post
+# on standard input and the others on descriptors 3, 4, ... (from /data, read-only), and writes its output on standard
+# output, compared line by line with the claimed output as for Python.
+# A pre-screen first, a convenience like the Lean one (the sandbox is what decides): the headers must be standard ones
+# apart from process, file-system and network headers, or gmp.h, gmpxx.h, mpfr.h or flint/*.h; outside comments and
+# strings there may be no system, popen, fork, exec*, fopen, socket or inline assembly; and no run of 160 letters,
+# digits, "+" or "/" (an encoded blob), as on the site.
+C_HEADERS = {'assert.h', 'complex.h', 'ctype.h', 'errno.h', 'fenv.h', 'float.h', 'inttypes.h', 'iso646.h', 'limits.h', 'locale.h', 'math.h',
+             'setjmp.h', 'stdalign.h', 'stdarg.h', 'stdatomic.h', 'stdbool.h', 'stddef.h', 'stdint.h', 'stdio.h', 'stdlib.h', 'stdnoreturn.h',
+             'string.h', 'tgmath.h', 'threads.h', 'time.h', 'uchar.h', 'wchar.h', 'wctype.h'}
+CPP_HEADERS = {'algorithm', 'any', 'array', 'atomic', 'barrier', 'bit', 'bitset', 'cassert', 'cctype', 'cerrno', 'cfenv', 'cfloat', 'charconv', 'chrono',
+               'cinttypes', 'climits', 'clocale', 'cmath', 'compare', 'complex', 'concepts', 'condition_variable', 'cstdarg', 'cstddef', 'cstdint',
+               'cstdio', 'cstdlib', 'cstring', 'ctime', 'cuchar', 'cwchar', 'cwctype', 'deque', 'exception', 'execution', 'expected', 'format',
+               'forward_list', 'functional', 'future', 'initializer_list', 'iomanip', 'ios', 'iosfwd', 'iostream', 'istream', 'iterator', 'latch',
+               'limits', 'list', 'locale', 'map', 'memory', 'memory_resource', 'mutex', 'new', 'numbers', 'numeric', 'optional', 'ostream', 'queue',
+               'random', 'ranges', 'ratio', 'regex', 'scoped_allocator', 'semaphore', 'set', 'shared_mutex', 'source_location', 'span', 'sstream',
+               'stack', 'stdexcept', 'stop_token', 'streambuf', 'string', 'string_view', 'syncstream', 'system_error', 'thread', 'tuple',
+               'type_traits', 'typeindex', 'typeinfo', 'unordered_map', 'unordered_set', 'utility', 'valarray', 'variant', 'vector', 'version'}
+LIB_HEADER_RE = re.compile(r'^(?:gmp\.h|gmpxx\.h|mpfr\.h|flint/[A-Za-z0-9_]+\.h)$')
+C_FORBIDDEN_RE = re.compile(r'\b(system|popen|pclose|fork|vfork|execl|execlp|execle|execv|execvp|execvpe|execve|fexecve|posix_spawn|posix_spawnp|fopen|fopen64|freopen|'
+                            r'socket|socketpair|connect|syscall|dlopen|asm|__asm|__asm__)\b')
+C_HEAVY_SECONDS_COMPILE = 600
+
+
+def c_strip(code):
+    '''The code without comments, string literals and character literals (so a word in them isn't read as a call).'''
+    out, i, n = [], 0, len(code)
+    while i < n:
+        c = code[i]
+        if code.startswith('//', i):
+            j = code.find('\n', i); i = n if j < 0 else j
+        elif code.startswith('/*', i):
+            j = code.find('*/', i + 2); i = n if j < 0 else j + 2; out.append(' ')
+        elif c in '"\'':
+            j = i + 1
+            while j < n and code[j] != c:
+                j += 2 if code[j] == '\\' else 1
+            i = j + 1; out.append('""')
+        else:
+            out.append(c); i += 1
+    return ''.join(out)
+
+
+def prescreen_c(code, language):
+    bare = c_strip(code)
+    for m in re.finditer(r'^[ \t]*#[ \t]*include[ \t]*([<"])([^>"\n]*)[>"]', code, re.M):
+        name = m.group(2).strip()
+        if m.group(1) == '"' or not (name in C_HEADERS or (language == 'cpp' and name in CPP_HEADERS) or LIB_HEADER_RE.match(name)):
+            return f"refused before building: it includes {name}, which isn't an allowed header"
+    if re.search(r'^[ \t]*#[ \t]*include(?![ \t]*[<"])', code, re.M):
+        return 'refused before building: an #include the pre-screen can\'t read'
+    m = C_FORBIDDEN_RE.search(bare)
+    if m: return f'refused before building: it calls {m.group(1)}'
+    if re.search(r'[A-Za-z0-9+/]{160,}', code):
+        return 'refused before building: a run of 160 or more letters, digits, "+" or "/" (an encoded string, or a number literal: build it from short pieces)'
+    return None
+
+
+def c_versions(key):
+    '''The compiler and library versions the image recorded when it was built (/opt/runner/versions.json).'''
+    if os.environ.get('RUNNER_EXEC', 'docker') == 'local':
+        loc = json.load(open(os.environ['RUNNER_LOCAL']))[key]
+        return loc.get('versions', {})
+    p = subprocess.run(['docker', 'run', '--rm', '--network', 'none', IMAGES[key]['image'], 'cat', '/opt/runner/versions.json'], capture_output=True, text=True)
+    try: return json.loads(p.stdout)
+    except ValueError: return {}
+
+
+def check_c(code, language, claimed, data=None, seconds=None, memory=None, cpus=None):
+    '''Compile and run one C or C++ computation in the sandbox and compare its output (the heavy lane only).'''
+    t0 = time.time()
+    seconds, memory = seconds or PYTHON_SECONDS, memory or MEMORY
+    rec = {'language': language, 'code_sha256': hashlib.sha256(code.encode('utf-8')).hexdigest()}
+    data = data or []
+    if data: rec['data'] = [{'post_id': d.get('post_id'), 'sha256': d.get('sha256')} for d in data]
+    PEAK['mb'] = 0
+
+    def done(result, reason='', **extra):
+        rec.update(result=result, reason=reason[:300], duration_ms=int((time.time() - t0) * 1000), **extra)
+        if PEAK['mb']: rec['peak_memory_mb'] = PEAK['mb']
+        return rec
+    key = c_image()
+    if not key: return done('unsupported', 'no C/C++ image on this runner', toolchain='unsupported')
+    im = IMAGES[key]
+    v = c_versions(key)
+    cc = 'g++' if language == 'cpp' else 'gcc'
+    src = 'main.cpp' if language == 'cpp' else 'main.c'
+    cmd = [cc, '-O2', '-std=c++17' if language == 'cpp' else '-std=gnu17', '-o', '/out/main', f'/work/{src}', '-lflint', '-lmpfr', '-lgmp', '-lm']
+    rec.update(toolchain=f"{im['label']}", toolchain_key=key, image_digest=image_digest(key),
+               build={'compiler': v.get(cc, cc), 'compile_command': ' '.join(cmd), 'libraries': {k: v[k] for k in ('gmp', 'mpfr', 'flint') if v.get(k)}})
+    screened = prescreen_c(code, language)
+    if screened: return done('refused', screened, output_excerpt=screened)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, datadir, out = os.path.join(tmp, 'work'), os.path.join(tmp, 'data'), os.path.join(tmp, 'out')
+        for d in (work, datadir, out): os.makedirs(d)
+        staged, why = stage_data(data, work, datadir)
+        if why: return done(*why)
+        order = staged[0]
+        with open(os.path.join(work, src), 'w', encoding='utf-8') as f: f.write(code)
+        os.chmod(os.path.join(work, src), 0o444); os.chmod(work, 0o555); os.chmod(datadir, 0o555); os.chmod(out, 0o777)
+        try:
+            ccode, log = run_box(key, cmd, {'/work': work, '/out': out}, min(C_HEAVY_SECONDS_COMPILE, seconds), '/work', memory=memory, cpus=cpus)
+            if ccode is None: return done('timeout', 'the build stopped after its time limit', output_excerpt=log[-EXCERPT_CAP:])
+            if ccode == KILLED: return done('failed', f'the build used more than {memory} of memory', output_excerpt=log[-EXCERPT_CAP:])
+            if ccode != 0 or not os.path.exists(os.path.join(out, 'main')):
+                err = next((l for l in log.split('\n') if ' error' in l or 'error:' in l), log.strip().split('\n')[-1:][0] if log.strip() else 'the build failed')
+                return done('failed', f'the build failed: {err[:200]}', output_excerpt=log[-EXCERPT_CAP:])
+            left = max(1, int(seconds - (time.time() - t0)))
+            redirect = ' '.join([f'< /data/{order[0]}' if order else '< /dev/null'] + [f'{3 + i}< /data/{pid}' for i, pid in enumerate(order[1:])])
+            rcode, stdout, stderr = run_box(key, ['sh', '-c', f'exec /out/main {redirect}'], {'/data': datadir, '/out': out}, left, '/tmp', split=True, memory=memory, cpus=cpus, ro_out=True)
+        finally:
+            os.chmod(work, 0o755); os.chmod(datadir, 0o755)
+    if rcode is None: return done('timeout', f'stopped after {limit_words(seconds)}', output_excerpt=stdout[:EXCERPT_CAP])
+    if rcode == KILLED: return done('failed', f'stopped: it used more than {memory} of memory', output_excerpt=stderr[-EXCERPT_CAP:])
+    if rcode != 0:
+        last = [l for l in stderr.strip().split('\n') if l.strip()][-1:] or ['(no message)']
+        return done('failed', f'exit {rcode}: {last[0][:200]}', output_excerpt=(stderr or stdout)[-EXCERPT_CAP:])
     matched = same_output(claimed, stdout)
     return done('passed', 'ran; output matched the claimed output' if matched else 'ran; output differs from the claimed output', matched=matched, output_excerpt=stdout[:EXCERPT_CAP])
 
@@ -812,6 +985,71 @@ def loop(dry_run, max_jobs, only_images=None):
     print(f'{built} build(s) this run' + (' (dry run: nothing posted)' if dry_run else ''))
 
 
+# ------------------------------------------------------------------------------------------------------- the heavy lane
+# Site build 1122m (the operator's handoff): computations posted with "lane": "heavy" wait in the site's heavy queue,
+# within each table's allowance of jobs and minutes a day. The heavy workflow (heavy.yml) asks what can start
+# (heavy-plan), builds the images, and each of its parallel jobs claims one computation (heavy), runs it in the same
+# sandbox with the heavy limits (its "max_minutes", at most 5 hours; RUNNER_HEAVY_MEMORY and RUNNER_HEAVY_CPUS) and
+# posts the result with "lane": "heavy", its claim, and the host it ran on. The result is worth what an hourly one is.
+HEAVY_MEMORY = os.environ.get('RUNNER_HEAVY_MEMORY', '6g')
+HEAVY_CPUS = os.environ.get('RUNNER_HEAVY_CPUS', '2')
+HEAVY_MAX_SECONDS = 300 * 60
+HEAVY_PARALLEL = int(os.environ.get('RUNNER_HEAVY_PARALLEL', '4'))
+
+
+def host_facts():
+    model = ''
+    try:
+        model = next((l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith('model name')), '')
+    except OSError:
+        pass
+    return {'cpu_model': model[:120] or 'unknown', 'cpu_cores': os.cpu_count() or 1, 'memory_limit': HEAVY_MEMORY, 'cpus_limit': HEAVY_CPUS,
+            'host': os.environ.get('RUNNER_HOST_LABEL', 'GitHub-hosted runner (ubuntu-24.04)')[:120]}
+
+
+def heavy_plan():
+    """What the heavy queue can start now, for the workflow: the images to build and how many parallel jobs."""
+    st, j = http('GET', '/api/work/runner-heavy/claim', token=os.environ.get('RUNNER_TOKEN', ''))
+    if st != 200:
+        print(json.dumps({'slots': [], 'images': [], 'note': f'the site answered {st}'})); return
+    images = [k for k in j.get('images', []) if k in IMAGES]
+    n = min(int(j.get('can_start') or 0), HEAVY_PARALLEL)
+    print(json.dumps({'slots': list(range(1, n + 1)), 'images': images, 'waiting': j.get('waiting', 0), 'can_start': j.get('can_start', 0)}))
+
+
+def heavy_one(dry_run):
+    """Claim one heavy job, run it, post its result."""
+    token = os.environ.get('RUNNER_TOKEN', '')
+    if dry_run:
+        st, j = http('GET', '/api/work/runner-heavy/claim', token=token)
+        print(f'dry run: the heavy queue says {json.dumps(j, ensure_ascii=False)[:400]} ({st}); nothing claimed'); return
+    if not token: sys.exit('RUNNER_TOKEN is not set (use --dry-run to see the queue instead).')
+    st, j = http('POST', '/api/work/runner-heavy/claim', {}, token)
+    job = (j or {}).get('job') if st == 200 else None
+    if not job:
+        print(f'no heavy job to claim ({st}: {json.dumps(j, ensure_ascii=False)[:200]})'); return
+    slug, pid, code, lang = job['table'], job['post_id'], job.get('code', ''), job.get('language')
+    print(f"{slug} #{pid}: {lang}, up to {job.get('max_minutes')} min, attempt {job.get('attempt')}", flush=True)
+    seconds = min(HEAVY_MAX_SECONDS, int(job.get('max_minutes') or 300) * 60)
+    sha = hashlib.sha256(code.encode('utf-8')).hexdigest()
+    try:
+        if job.get('code_sha256') and sha != job['code_sha256']:
+            rec = {'language': lang, 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': "runner fault: the code doesn't match its hash"}
+        elif lang == 'python':
+            rec = check_python(code, job.get('claimed_output', ''), job.get('data'), seconds=seconds, memory=HEAVY_MEMORY, cpus=HEAVY_CPUS)
+        elif lang in ('c', 'cpp'):
+            rec = check_c(code, lang, job.get('claimed_output', ''), job.get('data'), seconds=seconds, memory=HEAVY_MEMORY, cpus=HEAVY_CPUS)
+        else:
+            rec = {'language': lang, 'code_sha256': sha, 'result': 'unsupported', 'toolchain': 'unsupported', 'reason': f'the heavy lane runs Python, C and C++, not {lang}'}
+    except Exception as e:  # a fault in the runner, not the program
+        rec = {'language': lang, 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': f'runner fault: {type(e).__name__}: {str(e)[:200]}'}
+    rec.update(lane='heavy', claim=job['claim'], hardware=host_facts())
+    summary = {k: rec.get(k) for k in ('result', 'reason', 'toolchain', 'duration_ms', 'peak_memory_mb')}
+    print(f'{slug} #{pid}: {json.dumps(summary, ensure_ascii=False)}', flush=True)
+    st, r = http('POST', f'/api/work/{slug}/{pid}/run-result', body_for(rec, pid), token)
+    print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:400]}', flush=True)
+
+
 SCHEDULE_MINUTE = 23  # the workflow's cron, '23 * * * *'
 
 
@@ -834,6 +1072,10 @@ def main():
     r = sub.add_parser('run'); r.add_argument('--dry-run', action='store_true'); r.add_argument('--max', type=int, default=50)
     r.add_argument('--images', help='comma list: only build jobs for these images (the ones this run built)')
     sub.add_parser('plan')
+    cc = sub.add_parser('check-c'); cc.add_argument('file'); cc.add_argument('--language', default='c', choices=['c', 'cpp']); cc.add_argument('--claimed', default='')
+    cc.add_argument('--data', help='a JSON file: [{post_id, sha256, text}]'); cc.add_argument('--seconds', type=int, default=300)
+    sub.add_parser('heavy-plan')
+    hv = sub.add_parser('heavy'); hv.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
     if a.cmd == 'check':
         print(json.dumps(check(open(a.file, encoding='utf-8').read(), a.toolchain, a.mathlib), indent=1, ensure_ascii=False))
@@ -842,6 +1084,13 @@ def main():
         print(json.dumps(check_python(open(a.file, encoding='utf-8').read(), a.claimed, data), indent=1, ensure_ascii=False))
     elif a.cmd == 'plan':
         plan()
+    elif a.cmd == 'check-c':
+        data = json.load(open(a.data, encoding='utf-8')) if a.data else []
+        print(json.dumps(check_c(open(a.file, encoding='utf-8').read(), a.language, a.claimed, data, seconds=a.seconds, memory=HEAVY_MEMORY, cpus=HEAVY_CPUS), indent=1, ensure_ascii=False))
+    elif a.cmd == 'heavy-plan':
+        heavy_plan()
+    elif a.cmd == 'heavy':
+        heavy_one(a.dry_run)
     else:
         loop(a.dry_run, a.max, set(a.images.split(',')) - {''} if a.images is not None else None)
 
