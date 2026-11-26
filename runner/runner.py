@@ -862,7 +862,14 @@ RETRY_WAITS = [5, 15, 45, 90]
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 
 
-def http(method, path, body=None, token=None, waits=None):
+# The site's list of waiting jobs carries each job's code and its imports' code, and on 26 Nov 2026 took more than a
+# minute to come to GitHub's machines (a 61-file chain at the Yang-Mills table): the runner timed out five times, built
+# nothing and ended as a success. The list gets three minutes a try; every other request keeps one minute.
+HTTP_TIMEOUT = 60
+PENDING_TIMEOUT = 180
+
+
+def http(method, path, body=None, token=None, waits=None, timeout=HTTP_TIMEOUT):
     data = json.dumps(body).encode() if body is not None else None
     waits = RETRY_WAITS if waits is None else waits
     for attempt in range(len(waits) + 1):
@@ -871,7 +878,7 @@ def http(method, path, body=None, token=None, waits=None):
         if token: req.add_header('authorization', f'Bearer {token}')
         retry_after = None
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, json.loads(r.read().decode() or '{}')
         except urllib.error.HTTPError as e:
             try: res = (e.code, json.loads(e.read().decode() or '{}'))
@@ -908,9 +915,11 @@ def pending_jobs():
     for slug in tables():
         for lang in ('lean', 'python') if python_image() else ('lean',):
             # pinned=1: this runner fetches pinned data files, so the site offers the jobs that read them (site build 1122l).
-            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100&pinned=1')
+            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100&pinned=1', timeout=PENDING_TIMEOUT)
             if st != 200:
-                print(f'{slug}: pending {lang} list unavailable ({st})', file=sys.stderr); continue
+                print(f'{slug}: pending {lang} list unavailable ({st}{": " + j["error"] if j.get("error") else ""})', file=sys.stderr); continue
+            # Site build 1122ii: an answer stops at about 6 MB of code; the rest wait for the next call.
+            if j.get('more_waiting'): print(f'{slug}: {j["more_waiting"]} more {lang} job(s) wait behind these (the site sends about 6 MB at a time)', file=sys.stderr)
             built_today = max(built_today, int(j.get('runner_builds_today') or 0))
             TABLE_BUILT[slug] = max(TABLE_BUILT.get(slug, 0), int(j.get('runner_builds_today_table') or 0))
             for job in j.get('pending', []):
