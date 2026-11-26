@@ -43,5 +43,26 @@ plan[:] = [('drop', {}), (200, {})]; seen.clear(); slept.clear()
 st, j = runner.http('GET', '/api/work', None, None)
 assert st == 200 and len(slept) == 1, (st, slept); ok += 1; print('  ok a dropped connection is tried again')
 
+# A request that waits longer than its timeout is tried again; the pending list gets PENDING_TIMEOUT (26 Nov 2026).
+class Slow(H):
+    def handle_one(self):
+        seen.append(self.command)
+        if plan and plan[0] == 'slow': plan.pop(0); threading.Event().wait(1.5)  # time.sleep is stubbed above
+        body = b'{"pending": []}'
+        self.send_response(200); self.send_header('content-type', 'application/json'); self.send_header('content-length', str(len(body))); self.end_headers()
+        self.wfile.write(body)
+    do_GET = do_POST = handle_one
+srv2 = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Slow)
+threading.Thread(target=srv2.serve_forever, daemon=True).start()
+runner.SITE = f'http://127.0.0.1:{srv2.server_address[1]}'
+plan[:] = ['slow']; seen.clear(); slept.clear()
+st, j = runner.http('GET', '/api/work/x?runner_pending=1', None, None, timeout=0.5)
+assert st == 200 and len(seen) == 2 and len(slept) == 1, (st, seen, slept); ok += 1; print('  ok a timed-out request is tried again')
+plan[:] = ['slow']; seen.clear(); slept.clear()
+st, j = runner.http('GET', '/api/work/x?runner_pending=1', None, None, timeout=5)
+assert st == 200 and len(seen) == 1 and not slept, (st, seen, slept); ok += 1; print('  ok a longer timeout waits for a slow answer')
+assert runner.PENDING_TIMEOUT >= 180 and runner.HTTP_TIMEOUT == 60; ok += 1; print('  ok the pending list gets three minutes, other requests one')
+srv2.shutdown()
+
 srv.shutdown()
 print(f'http retry: {ok} passed')
