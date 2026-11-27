@@ -78,4 +78,18 @@ reject.clear(); replayed.clear()
 r = runner.check('theorem t : True := trivial -- uses it again', imports=[bad])
 assert replayed == ['Main', bad['module']] and r['result'] == 'passed', (replayed, r)
 ok += 1; print('  ok a failed replay is not remembered: the next job replays that import again')
-print(f'replay once: {ok} passed')
+
+
+# 27 Nov 2026: an import found in the cache still has its toolchain checked, so the answer doesn't depend on whether an
+# earlier job built it (the sandbox case l7idx_b2.lean@import-without-toolchain passed only after a case that built it).
+real_choose = runner.choose_image
+named = dict(chain[0])
+runner.choose_image = lambda code, toolchain=None, mathlib=None: (KEY, '') if toolchain == 'v4.35.0' or 'Lean' in code else (None, "the file doesn't say which Lean version")
+named.update(toolchain_requested='v4.35.0')
+r = runner.check('-- Lean 4\ntheorem t : True := trivial -- with its toolchain', imports=[named])
+assert r['result'] == 'passed', r
+r = runner.check('-- Lean 4\ntheorem t : True := trivial -- without', imports=[dict(chain[0])])
+assert r['result'] == 'unsupported' and 'the import #mwchain00-aaaaaa' in r['reason'], r
+runner.choose_image = real_choose
+print("  ok an import already in the cache is still refused when it doesn't name its toolchain")
+print('replay once and imports: all passed')
