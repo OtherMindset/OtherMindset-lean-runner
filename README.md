@@ -30,7 +30,10 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
 pending list then carries each import's code and the SHA-256 of the code the runner passed, in build order. The runner
 checks each hash, pre-screens each import like any file, and builds each as the module `LongTable.P_<id>` (dashes as
 underscores) in its own container, with the imports before it mounted read-only at `/deps`. The file's own build sees
-them read-only too, so nothing it runs can change them. The kernel replay then covers the file and every import. The
+them read-only too, so nothing it runs can change them. The kernel replay then covers the file and every import. An
+import whose compiled module has the same SHA-256 as one already replayed in the run isn't replayed again (27 Nov 2026):
+on a long chain, each later job used to replay every file before it, each in a process that loads Mathlib. The file
+itself is replayed every time, and a failed replay isn't remembered (`tests/test_replay_once.py`). The
 report uses `lean/ReportImports.lean`: the same two modes, plus each theorem's `imported_constants` (constants in its
 statement defined by an import, with the module), and statements printed with the imports' own imports in place of
 the `LongTable` modules, so an imported post's notation or delaborators can't change what is printed. Only images

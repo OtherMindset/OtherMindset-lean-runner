@@ -268,6 +268,22 @@ CACHE_NAME_RE = re.compile(r'^([A-Za-z0-9._-]+)-([0-9a-f]{64})-([PD]_[A-Za-z0-9_
 CACHE_LIMIT_BYTES = int(os.environ.get('OLEAN_CACHE_LIMIT_MB', '3000')) * 1024 * 1024
 
 
+# Imports already through the kernel replay in this run, by image, module and the SHA-256 of the compiled module
+# (27 Nov 2026). A chain's file 30 used to replay files 1 to 29 again, each in its own process that loads Mathlib,
+# though each had passed minutes before in the same run: on the Yang-Mills chain a job grew from 3 to 6 minutes as
+# the chain went on. The same compiled bytes get the same answer, so an import is replayed once per run; Main is
+# replayed every time, as before. Kept for the run only.
+REPLAYED = set()
+
+
+def olean_digest(path):
+    """SHA-256 of a compiled module, or None if it can't be read."""
+    try:
+        with open(path, 'rb') as f: return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def load_cache():
     """Fills OLEAN_CACHE from what earlier runs left in CACHE_DIR. Returns how many modules it found."""
     n = 0
@@ -419,6 +435,12 @@ def check(code, toolchain=None, mathlib=None, imports=None, data=None):
         if imports: shutil.copytree(os.path.join(jdeps, 'LongTable'), os.path.join(jchk, 'LongTable'))
         # 2. Kernel replay, in a fresh process: every declaration in Main (and in each import) through the kernel again.
         for mod in ['Main'] + [i['module'] for i in imports]:
+            seen = None
+            if mod != 'Main':
+                digest = olean_digest(os.path.join(jchk, 'LongTable', f"{mod.split('.', 1)[1]}.olean"))
+                seen = (key, mod, digest) if digest else None
+                if seen in REPLAYED:
+                    continue
             cmd = im['replay'][:-1] + [mod] if im['replay'][-1] == 'Main' else im['replay']
             rc, rlog = run_box(key, cmd, {'/checks': jchk}, CHECK_SECONDS, '/checks')
             if rc is None:
@@ -428,6 +450,8 @@ def check(code, toolchain=None, mathlib=None, imports=None, data=None):
             if rc != 0:
                 m = re.search(r"declaration '([^'\n]{1,200})'", rlog) or re.search(r"'([^'\n]{1,200})' has type", rlog)
                 return done('failed', f"the kernel replay rejected {m.group(1) if m else 'a declaration'}{'' if mod == 'Main' else f' in the import {mod}'}", output_excerpt=rlog[-EXCERPT_CAP:])
+            if seen:
+                REPLAYED.add(seen)
         # 3. Axioms and statements, from the runner's own script against the built module.
         # Two processes, so only one copy of Mathlib's environment is in memory at a time: the axioms (from the module
         # imported plainly), then the statements (printed among the module's imports, with their notation).
