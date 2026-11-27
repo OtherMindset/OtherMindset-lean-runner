@@ -934,6 +934,11 @@ def body_for(rec, post_id):
 
 
 TABLE_BUILT = {}  # today's Lean builds at each table, as the site counts them (site build 1118d)
+MORE_WAITING = {}  # jobs the site held back from its last answer, by table and language (its 6 MB limit)
+# 27 Nov 2026: a run asks the site again when its answer held jobs back, until --max, the daily cap or this many
+# seconds after the run began; before, a run built one answer's worth (18 jobs) and stopped. The run job is allowed
+# 330 minutes, of which setup takes about 30, and a job can take up to BUILD_SECONDS more after the last start.
+RUN_START_BUDGET = int(os.environ.get('RUNNER_START_BUDGET', str(240 * 60)))
 
 
 def pending_jobs():
@@ -946,6 +951,7 @@ def pending_jobs():
             if st != 200:
                 print(f'{slug}: pending {lang} list unavailable ({st}{": " + j["error"] if j.get("error") else ""})', file=sys.stderr); continue
             # Site build 1122ii: an answer stops at about 6 MB of code; the rest wait for the next call.
+            MORE_WAITING[(slug, lang)] = int(j.get('more_waiting') or 0)
             if j.get('more_waiting'): print(f'{slug}: {j["more_waiting"]} more {lang} job(s) wait behind these (the site sends about 6 MB at a time)', file=sys.stderr)
             built_today = max(built_today, int(j.get('runner_builds_today') or 0))
             TABLE_BUILT[slug] = max(TABLE_BUILT.get(slug, 0), int(j.get('runner_builds_today_table') or 0))
@@ -985,9 +991,29 @@ def loop(dry_run, max_jobs, only_images=None):
     print(f'{load_cache()} compiled imports kept from earlier runs; at most {tcap} Lean builds a day for any one table')
     heartbeat(token, dry_run, 'start', waiting=len(jobs), built_today=built_today, daily_cap=cap, table_cap=tcap, max_per_run=max_jobs)
     built, py_spent, ran = 0, 0.0, 0
-    by_table = {}
-    for job in jobs:
+    by_table, seen, began = {}, set(), time.monotonic()
+
+    def more():
+        """The next answer's jobs, when the last one held some back and there is room in this run (not in a dry run:
+        nothing was posted, so the site would send the same jobs again)."""
+        if dry_run or not any(MORE_WAITING.values()) or built >= left or time.monotonic() - began > RUN_START_BUDGET:
+            return []
+        print(f'Asking the site for the jobs it held back ({sum(MORE_WAITING.values())} waiting behind the last answer)', flush=True)
+        fresh, _ = pending_jobs()
+        fresh = [j for j in fresh if (j['table'], j['post_id']) not in seen]
+        fresh.sort(key=lambda j: 0 if j.get('language') == 'python' else 1)
+        return fresh
+
+    queue = list(jobs)
+    while True:
+        if not queue:
+            queue = more()      # after the last job's result is posted, so the site no longer lists it
+            if not queue:
+                break
+            jobs = jobs + queue
+        job = queue.pop(0)
         slug, pid, code = job['table'], job['post_id'], job.get('code', '')
+        seen.add((slug, pid))
         sha = hashlib.sha256(code.encode('utf-8')).hexdigest()
         if job.get('code_sha256') and sha != job['code_sha256']:
             print(f"{slug} #{pid}: the code doesn't match its hash; skipped", file=sys.stderr); continue
@@ -1016,7 +1042,7 @@ def loop(dry_run, max_jobs, only_images=None):
             print(json.dumps(body, indent=1, ensure_ascii=False)); continue
         st, r = http('POST', f'/api/work/{slug}/{pid}/run-result', body, token)
         print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:400]}', flush=True)
-    heartbeat(token, dry_run, 'end', waiting=len(jobs) - ran, built_today=built_today + built, daily_cap=cap, table_cap=tcap, max_per_run=max_jobs, built_this_run=built, python_seconds=int(py_spent))
+    heartbeat(token, dry_run, 'end', waiting=max(0, len(jobs) - ran) + sum(MORE_WAITING.values()), built_today=built_today + built, daily_cap=cap, table_cap=tcap, max_per_run=max_jobs, built_this_run=built, python_seconds=int(py_spent))
     prune_cache()
     print(f'{built} build(s) this run' + (' (dry run: nothing posted)' if dry_run else ''))
 
