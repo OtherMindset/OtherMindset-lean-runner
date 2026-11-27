@@ -340,17 +340,20 @@ def build_imports(key, imports, jdeps, done):
         if hashlib.sha256(code.encode('utf-8')).hexdigest() != imp.get('code_sha256'):
             return done('refused', f"the import #{imp.get('post_id')} isn't the code its hash names")
         short = mod.split('.', 1)[1]
-        cached = OLEAN_CACHE.get((key, mod, imp.get('code_sha256')))
-        if cached and os.path.isfile(cached):
-            shutil.copyfile(cached, os.path.join(jdeps, 'LongTable', f'{short}.olean'))
-            os.utime(cached)  # used now: pruning drops the modules used longest ago
-            continue
+        # The import's toolchain and pre-screen are checked before the cache is (27 Nov 2026): a module built for
+        # another job in the run used to be taken as it was, so the same import passed or was "unsupported" depending
+        # on whether an earlier job had built it. Both checks read only the text.
         if not imp.get('generated'):
             # The import's own post names its toolchain and Mathlib when its file's header doesn't (site build 1117h).
             ikey, why = choose_image(code, imp.get('toolchain_requested'), imp.get('mathlib'))
             if ikey != key: return done('unsupported', f"the import #{imp.get('post_id')} needs {ikey or why}, not this file's toolchain")
             screened = prescreen(code)
             if screened: return done('refused', f"the import #{imp.get('post_id')} is {screened}")
+        cached = OLEAN_CACHE.get((key, mod, imp.get('code_sha256')))
+        if cached and os.path.isfile(cached):
+            shutil.copyfile(cached, os.path.join(jdeps, 'LongTable', f'{short}.olean'))
+            os.utime(cached)  # used now: pruning drops the modules used longest ago
+            continue
         work = tempfile.mkdtemp(prefix='lrimp-')
         try:
             iin, iout = os.path.join(work, 'in'), os.path.join(work, 'out')
