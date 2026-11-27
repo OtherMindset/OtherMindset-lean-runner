@@ -107,8 +107,12 @@ jobs:
           python3 tests/run_cases.py
 
       # Compiled imports from earlier runs (site build 1118d): each module is named by its image, code hash and post,
-      # so a file is built as an import once, not once a run. The newest saved copy is restored.
+      # so a file is built as an import once, not once a run. The newest saved copy is restored. Always (27 Nov
+      # 2026): when a sandbox test failed, this step used to be skipped, the run built every import from nothing, and
+      # its save became the newest copy, without the imports earlier runs had kept (37 MB became 28 MB on 27 Nov).
       - name: Restore compiled imports
+        id: restore
+        if: always() && needs.plan.outputs.jobs != '0'
         uses: actions/cache/restore@v4
         with:
           path: .olean-cache
@@ -124,9 +128,11 @@ jobs:
           DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '--dry-run' || '' }}
         run: python3 runner/runner.py run $DRY --max "${{ inputs.max || '50' }}" --images "${{ steps.which.outputs.images }}"
 
-      # Saved under a key of what the directory holds, so a run that built nothing new saves nothing.
+      # Saved under a key of what the directory holds, so a run that built nothing new saves nothing (GitHub then
+      # answers "Unable to reserve cache ... another job may be creating this cache": the copy already exists). Only
+      # after a restore, so a run that started without the saved copy can't replace it with less.
       - name: Save compiled imports
-        if: always() && needs.plan.outputs.jobs != '0'
+        if: always() && needs.plan.outputs.jobs != '0' && steps.restore.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: .olean-cache
