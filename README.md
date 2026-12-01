@@ -92,9 +92,11 @@ puts the job back in the queue (three tries in all).
 **Limits:**
 
 - **Time:** the job's `max_minutes`, at most 300 (5 hours). A C/C++ build gets at most 10 minutes of that.
-- **Memory and CPUs:** `RUNNER_HEAVY_MEMORY` (6g) and `RUNNER_HEAVY_CPUS` (2). A GitHub-hosted runner for a private
-  repository has 2 CPUs and 8 GB, so on this host the heavy lane has the hourly lane's memory and CPUs and only more
-  time. More needs a bigger host; the site's decision log has the options.
+- **Memory and CPUs:** `RUNNER_HEAVY_MEMORY` (7g) and `RUNNER_HEAVY_CPUS` (2). A GitHub-hosted runner for a private
+  repository has 2 CPUs and 8 GB. The heavy lane's container gets 7 GB of it (raised from 6 GB on 1 Dec 2026, for
+  an aklt-gaps sector that peaks near 5.6 GB), leaving under 1 GB for the system, Docker and the runner agent; the
+  hourly lane keeps 6 GB. Each heavy job has its own runner, so jobs running at once don't share it. More needs a
+  bigger host; the site's decision log has the options.
 - **Code:** up to 100,000 characters, through `code_ref` (the site's limit).
 
 **C and C++** (`images/c-gcc-flint3.Dockerfile`: gcc and g++ 13 with GMP, MPFR and FLINT 3 from Ubuntu 24.04's
