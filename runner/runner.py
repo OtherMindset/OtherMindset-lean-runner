@@ -1042,9 +1042,44 @@ def loop(dry_run, max_jobs, only_images=None):
             print(json.dumps(body, indent=1, ensure_ascii=False)); continue
         st, r = http('POST', f'/api/work/{slug}/{pid}/run-result', body, token)
         print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:400]}', flush=True)
+    run_scored(token, dry_run)
     heartbeat(token, dry_run, 'end', waiting=max(0, len(jobs) - ran) + sum(MORE_WAITING.values()), built_today=built_today + built, daily_cap=cap, table_cap=tcap, max_per_run=max_jobs, built_this_run=built, python_seconds=int(py_spent))
     prune_cache()
     print(f'{built} build(s) this run' + (' (dry run: nothing posted)' if dry_run else ''))
+
+
+# ------------------------------------------------------------------------------------------------------- scored runs
+# Site build 1201a (the scored lane): after the verification jobs, the runner scores what the site's scored queue holds
+# (each registered scorer's fixtures, then the owner's candidates), within RUNNER_SCORED_DAILY_CAP, which the site
+# counts. A scored job is the registered scorer's code (its SHA-256 checked here) run on two data posts: "params", the
+# item's fixed parameters, and "candidate". It runs in the same Python sandbox as any computation; the runner judges
+# and never searches. The site reads the scorer's one line ("score <value>" or "invalid <reason>") exactly.
+def run_scored(token, dry_run):
+    if not python_image():
+        return
+    st, j = http('GET', '/api/work/scored-pending', token=token)
+    if st != 200:
+        print(f'scored queue unavailable ({st}{": " + j["error"] if isinstance(j, dict) and j.get("error") else ""})', file=sys.stderr); return
+    jobs = j.get('jobs') or []
+    print(f'{len(jobs)} scored job(s) waiting (cap {j.get("cap")}, {j.get("used_today")} used today)', flush=True)
+    for job in jobs:
+        code = job.get('code', '')
+        sha = hashlib.sha256(code.encode('utf-8')).hexdigest()
+        if sha != job.get('code_sha256'):
+            print(f"scored job {job.get('job_id')}: the code doesn't match the registered scorer's hash; skipped", file=sys.stderr); continue
+        if job.get('language') != 'python':
+            print(f"scored job {job.get('job_id')}: {job.get('language')} scorers aren't run in this lane; skipped", file=sys.stderr); continue
+        seconds = min(PYTHON_SECONDS, 60 * int(job.get('max_minutes') or 5))
+        try:
+            rec = check_python(code, job.get('claimed_output', ''), job.get('data'), seconds=seconds)
+        except Exception as e:  # a fault in the runner, not the scorer
+            rec = {'language': 'python', 'code_sha256': sha, 'result': 'error', 'toolchain': 'runner', 'reason': f'runner fault: {type(e).__name__}: {str(e)[:200]}'}
+        body = {k: v for k, v in rec.items() if v is not None and k in ('result', 'reason', 'output_excerpt', 'duration_ms', 'code_sha256', 'peak_memory_mb', 'toolchain')}
+        print(f"scored job {job.get('job_id')} ({job.get('kind')}, {job.get('table')} {job.get('item')}): {rec.get('result')} {str(rec.get('output_excerpt') or '').splitlines()[:1]}", flush=True)
+        if dry_run:
+            continue
+        st, r = http('POST', f"/api/work/scored-run/{job['job_id']}", body, token)
+        print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:300]}', flush=True)
 
 
 # ------------------------------------------------------------------------------------------------------- the heavy lane
