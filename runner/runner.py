@@ -964,7 +964,14 @@ def plan():
     """Which images the waiting jobs need (for the workflow, so it builds only those)."""
     jobs, built_today = pending_jobs()
     need = sorted({k for k in ((python_image() if j.get('language') == 'python' else choose_image(j.get('code', ''), j.get('toolchain_requested'), j.get('mathlib'))[0]) for j in jobs) if k})
-    print(json.dumps({'jobs': len(jobs), 'images': need, 'built_today': built_today}))
+    # Site build 1201b: scored jobs count too (peeked, not claimed), so a run with no Lean work still runs them.
+    scored = 0
+    token = os.environ.get('RUNNER_TOKEN', '')
+    if token:
+        st, j = http('GET', '/api/work/scored-pending?peek=1', token=token)
+        if st == 200 and isinstance(j, dict): scored = int(j.get('waiting') or 0)
+    if scored and python_image() and python_image() not in need: need = sorted(need + [python_image()])
+    print(json.dumps({'jobs': len(jobs) + scored, 'images': need, 'built_today': built_today, 'scored': scored}))
     # Site build 1117t (handoff 28, item 1): every run reports that it started, even with nothing to build, so the site
     # can tell an idle runner from one that didn't run (GitHub skips scheduled runs when it is busy).
     heartbeat(os.environ.get('RUNNER_TOKEN', ''), False, 'plan', waiting=len(jobs), built_today=built_today,
