@@ -71,6 +71,12 @@ def nonVacuity (thm : Name) (ty : Expr) (others : Array (Name × Expr)) : MetaM 
           return Json.mkObj [("result", "witnessed"), ("hypotheses", toJson hyps.size), ("witness", toJson n.toString)]
     return Json.mkObj [("result", "unwitnessed"), ("hypotheses", toJson hyps.size)]
 
+-- Known values (the owner's handoff 45, Part 3 item 4; site build 1201dd). A theorem with binders should be applied
+-- in the same module to at least one concrete case: a theorem with no binders whose proof uses it. Its statement is
+-- the instance (shown beside it, so a reader can compare it with the known answer). Reported, never a reason to fail.
+def instancesOf (thm : Name) (closedThms : Array (Name × Expr)) : Array String :=
+  (closedThms.filter fun (n, v) => n != thm && v.getUsedConstants.contains thm).toList.take 5 |>.toArray.map (·.1.toString)
+
 def axiomsReport (modName : Name) : IO Json := do
   let env ← importModules #[{ module := modName }] {} (trustLevel := 0)
   let some modIdx := env.getModuleIdx? modName
@@ -79,6 +85,8 @@ def axiomsReport (modName : Name) : IO Json := do
   let ctx : Core.Context := { fileName := "<report>", fileMap := default, maxHeartbeats := 0 }
   let mut thms : Array Json := #[]
   let thmTypes := data.constants.filterMap fun ci => match ci with | .thmInfo t => some (t.name, t.type) | _ => none
+  -- Theorems with no binders (a single case), with their proofs, for the known-values instances.
+  let closedThms := data.constants.filterMap fun ci => match ci with | .thmInfo t => (if t.type.isForall then none else some (t.name, t.value)) | _ => none
   let mut axs : Array Json := #[]
   for ci in data.constants do
     match ci with
@@ -89,7 +97,7 @@ def axiomsReport (modName : Name) : IO Json := do
       let nv ← try (((nonVacuity t.name t.type thmTypes).run' : CoreM Json).toIO ctx { env := env }).map (·.1)
         catch _ => pure (Json.mkObj [("result", "error")])
       thms := thms.push <| Json.mkObj [("name", toJson shown.toString), ("axioms", toJson (used.map (·.toString))),
-        ("local_constants", toJson (locals.map (·.toString))), ("nonvacuity", nv)]
+        ("local_constants", toJson (locals.map (·.toString))), ("nonvacuity", nv), ("instances", toJson (instancesOf t.name closedThms)), ("closed", toJson (!t.type.isForall))]
     | .axiomInfo a => axs := axs.push (toJson a.name.toString)
     | _ => pure ()
   return Json.mkObj [("module", toJson modName.toString), ("theorems", Json.arr thms), ("declared_axioms", Json.arr axs)]
