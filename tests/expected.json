@@ -247,5 +247,30 @@
     "post_id": "mwkhjuhi-l8lzpi"
    }
   ]
+ },
+ "nonvacuity.lean": {
+  "toolchain": "4.15.0",
+  "result": "passed",
+  "nonvacuity": {
+   "with_hyp": "witnessed",
+   "with_hyp_w": "no_hypotheses",
+   "vacuous": "unwitnessed",
+   "two_hyps": "witnessed",
+   "two_hyps_w": "no_hypotheses",
+   "closed": "no_hypotheses"
+  }
+ },
+ "nonvacuity.lean@4.35": {
+  "file": "nonvacuity.lean",
+  "toolchain": "4.35.0",
+  "result": "passed",
+  "nonvacuity": {
+   "with_hyp": "witnessed",
+   "with_hyp_w": "no_hypotheses",
+   "vacuous": "unwitnessed",
+   "two_hyps": "witnessed",
+   "two_hyps_w": "no_hypotheses",
+   "closed": "no_hypotheses"
+  }
  }
 }
