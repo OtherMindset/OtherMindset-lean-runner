@@ -25,6 +25,20 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
    `axiom` the module declares. A theorem resting on anything outside {propext, Classical.choice, Quot.sound} means
    `failed`, naming the theorem: `sorryAx` for a `sorry`, a `native_decide` axiom, or a user axiom. So does a declared
    axiom, and so does a module with no theorem.
+6. **Non-vacuity** (site build 1201z, the owner's handoff 45, Part 3 item 3; reported, never a reason to fail). The
+   axioms report also gives each theorem's `nonvacuity`. A theorem whose binders include propositions (hypotheses) is
+   vacuous if they can't all hold, so the report looks in the same module for a theorem stating that they can: the
+   existential closure of its binders, as `∃ xs, H₁ ∧ … ∧ Hₖ` or `∃ xs, ∃ (h₁ : H₁), …, True`, matched by `isDefEq`
+   with a heartbeat cap. Results: `no_hypotheses` (no proposition among the binders), `witnessed` (with the witness's
+   name), `unwitnessed`, or `error`. A statement like `∀ p q : Prop, p ∧ q → q ∧ p` has a hypothesis (`p ∧ q`), so it
+   needs a witness too. The site shows this as item 3 of a machine-checked entry's audit.
+
+**Audits** (site build 1201z). Lean results passed before non-vacuity was reported, and cited by a machine-checked
+entry, come back in the pending answer as `audits` (asked for with `&audit=1`). After the run's own jobs, the runner
+builds up to `RUNNER_AUDITS_PER_RUN` (default 10) of them again, the kissing-number table's first, within the daily and
+per-table caps, and posts only each theorem's non-vacuity to `/api/work/{table}/{id}/run-audit`. The passing result is
+never replaced, so no entry's status moves; an audit whose build doesn't pass this time posts nothing
+(`tests/test_audit.py`).
 
 **Imports** (the site's build 1117b). A post may import earlier posts the runner built (`"imports"` on the site). The
 pending list then carries each import's code and the SHA-256 of the code the runner passed, in build order. The runner

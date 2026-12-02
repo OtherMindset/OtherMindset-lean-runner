@@ -28,6 +28,8 @@ for name, want in expected.items():
                         'toolchain_requested': imp.get('toolchain'), 'mathlib': imp.get('mathlib')})
     rec = runner.check(code, want.get('post_toolchain'), want.get('post_mathlib'), imports=imports)
     ok = rec['result'] == want['result'] and all(s in (rec.get('reason', '') + ' ' + rec.get('output_excerpt', '')) for s in want.get('reason_has', []))
+    # Site build 1201z: each theorem's non-vacuity, when the case names it.
+    if want.get('nonvacuity'): ok = ok and {t['name']: (t.get('nonvacuity') or {}).get('result') for t in rec.get('theorems', [])} == want['nonvacuity']
     fails += not ok
     print(f"{'ok   ' if ok else 'FAIL '} {name}: {rec['result']} - {rec.get('reason', '')}")
     if not ok or os.environ.get('VERBOSE'): print(json.dumps(rec, indent=1, ensure_ascii=False)[:3000])

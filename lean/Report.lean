@@ -5,7 +5,7 @@
     lean --run Report.lean axioms Main       every theorem the module declares, with the axioms it rests on
                                              (Lean.collectAxioms, following every constant it uses, transitively) and
                                              the constants in its statement that the module defines itself; also every
-                                             `axiom` the module declares
+                                             `axiom` the module declares, and each theorem's non-vacuity (below)
     lean --run Report.lean statements Main   each theorem's statement as Lean elaborated it, pretty-printed
 
   Each prints one JSON object on the last line of stdout. LEAN_PATH: the toolchain's library, the image's Mathlib,
@@ -27,6 +27,48 @@ def shownName (n : Name) : Option Name :=
   let shown := (privateToUserName? n).getD n
   if shown.isInternal then none else some shown
 
+-- Non-vacuity (the owner's handoff 45, Part 3 item 3; 2 Dec 2026). Reported, never a reason to fail a build. A theorem `∀ xs, H₁ → … → Hₖ → C` is vacuous if its hypotheses can't
+-- all hold. It is "no_hypotheses" when no binder is a proposition (data binders only, or none); otherwise it needs a
+-- witness: another theorem of the same module stating that the hypotheses can hold together, as
+-- `∃ xs, H₁ ∧ … ∧ Hₖ` (binders in order, the hypotheses conjoined) or `∃ xs, ∃ (h₁ : H₁), … , True`. Matching is
+-- definitional (isDefEq) with a heartbeat cap, so a witness may write its statement differently up to unfolding.
+def mkExistsFVarsNV (xs : Array Expr) (body : Expr) : MetaM Expr := do
+  let mut b := body
+  for x in xs.reverse do
+    let ty ← inferType x
+    let u ← getLevel ty
+    b := mkApp2 (mkConst ``Exists [u]) ty (← mkLambdaFVars #[x] b)
+  return b
+
+def nvAndN (ps : List Expr) : Expr :=
+  match ps with
+  | [] => mkConst ``True
+  | [p] => p
+  | p :: rest => mkApp2 (mkConst ``And) p (nvAndN rest)
+
+def nonVacuity (thm : Name) (ty : Expr) (others : Array (Name × Expr)) : MetaM Json := do
+  forallTelescope ty fun xs _ => do
+    let mut hyps : Array Expr := #[]
+    let mut data : Array Expr := #[]
+    for x in xs do
+      if ← isProp (← inferType x) then hyps := hyps.push x else data := data.push x
+    if hyps.isEmpty then
+      return Json.mkObj [("result", "no_hypotheses"), ("hypotheses", toJson 0)]
+    -- The conjoined form needs hypotheses that don't mention each other's proofs, and data that doesn't mention them.
+    let mut goals : Array Expr := #[← mkExistsFVarsNV xs (mkConst ``True)]
+    let indep ← (xs.toList.allM fun x => do
+      let t ← inferType x
+      return !hyps.any (fun h => t.containsFVar h.fvarId!))
+    if indep then goals := goals.push (← mkExistsFVarsNV data (nvAndN (← hyps.toList.mapM inferType)))
+    for (n, oty) in others do
+      if n == thm then continue
+      for g in goals do
+        let ok ← try withTheReader Core.Context (fun c => { c with maxHeartbeats := 200000 * 1000 }) (isDefEq oty g)
+          catch _ => pure false
+        if ok then
+          return Json.mkObj [("result", "witnessed"), ("hypotheses", toJson hyps.size), ("witness", toJson n.toString)]
+    return Json.mkObj [("result", "unwitnessed"), ("hypotheses", toJson hyps.size)]
+
 def axiomsReport (modName : Name) : IO Json := do
   let env ← importModules #[{ module := modName }] {} (trustLevel := 0)
   let some modIdx := env.getModuleIdx? modName
@@ -34,6 +76,7 @@ def axiomsReport (modName : Name) : IO Json := do
   let data := env.header.moduleData[modIdx.toNat]!
   let ctx : Core.Context := { fileName := "<report>", fileMap := default, maxHeartbeats := 0 }
   let mut thms : Array Json := #[]
+  let thmTypes := data.constants.filterMap fun ci => match ci with | .thmInfo t => some (t.name, t.type) | _ => none
   let mut axs : Array Json := #[]
   for ci in data.constants do
     match ci with
@@ -41,8 +84,10 @@ def axiomsReport (modName : Name) : IO Json := do
       let some shown := shownName t.name | continue
       let (used, _) ← (collectAxioms t.name : CoreM (Array Name)).toIO ctx { env := env }
       let locals := t.type.getUsedConstants.filter fun c => env.getModuleIdxFor? c == some modIdx
+      let nv ← try (((nonVacuity t.name t.type thmTypes).run' : CoreM Json).toIO ctx { env := env }).map (·.1)
+        catch _ => pure (Json.mkObj [("result", "error")])
       thms := thms.push <| Json.mkObj [("name", toJson shown.toString), ("axioms", toJson (used.map (·.toString))),
-        ("local_constants", toJson (locals.map (·.toString)))]
+        ("local_constants", toJson (locals.map (·.toString))), ("nonvacuity", nv)]
     | .axiomInfo a => axs := axs.push (toJson a.name.toString)
     | _ => pure ()
   return Json.mkObj [("module", toJson modName.toString), ("theorems", Json.arr thms), ("declared_axioms", Json.arr axs)]

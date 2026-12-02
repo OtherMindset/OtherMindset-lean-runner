@@ -500,6 +500,21 @@ def span(seconds):
 NAME_RE = re.compile(r"^[^\s\x00-\x1f]{1,300}$")
 
 
+NONVACUITY = ('no_hypotheses', 'witnessed', 'unwitnessed', 'error')
+
+
+def nonvacuity_of(x):
+    """The report's non-vacuity on one theorem (the owner's handoff 45, Part 3 item 3), strictly checked: reported,
+    never a reason to fail a build."""
+    if not isinstance(x, dict) or x.get('result') not in NONVACUITY: return None
+    out = {'result': x['result']}
+    if isinstance(x.get('hypotheses'), int) and 0 <= x['hypotheses'] < 1000: out['hypotheses'] = x['hypotheses']
+    if x['result'] == 'witnessed':
+        if not (isinstance(x.get('witness'), str) and NAME_RE.match(x['witness'])): return None
+        out['witness'] = x['witness']
+    return out
+
+
 def parse_report(log, mode):
     """A report's last JSON line, strictly checked (it came out of a process that loaded the untrusted module)."""
     for line in reversed(log.splitlines()):
@@ -512,6 +527,7 @@ def parse_report(log, mode):
                 return {str(t['name'])[:300]: str(t['statement'])[:2000] for t in j['statements'][:200]}
             thms = [{'name': str(t['name'])[:300], 'axioms': [str(a)[:200] for a in t['axioms']][:50],
                      'local_constants': [str(a)[:200] for a in t.get('local_constants', [])][:30],
+                     **({'nonvacuity': nv} if (nv := nonvacuity_of(t.get('nonvacuity'))) else {}),
                      **({'imported_constants': [{'name': str(c['name'])[:200], 'module': str(c['module'])[:80]} for c in t['imported_constants'][:30]
                                                 if MODULE_RE.match(str(c.get('module', '')))]} if t.get('imported_constants') else {})} for t in j['theorems']][:200]
             if not all(NAME_RE.match(t['name']) for t in thms): return None
@@ -941,13 +957,27 @@ MORE_WAITING = {}  # jobs the site held back from its last answer, by table and 
 RUN_START_BUDGET = int(os.environ.get('RUNNER_START_BUDGET', str(240 * 60)))
 
 
+# Site build 1201z (the owner's handoff 45, Part 3): Lean results passed before the runner reported non-vacuity, cited
+# by machine-checked entries. After the run's own jobs, the runner builds up to AUDITS_PER_RUN of them again, within the
+# daily and per-table caps, and posts only the non-vacuity of each theorem (run-audit): the result itself is never
+# replaced, so no entry's status moves. The kissing-number table's certificates go first (the owner's order).
+AUDITS = []
+AUDITS_PER_RUN = int(os.environ.get('RUNNER_AUDITS_PER_RUN', '10'))
+AUDIT_FIRST = ('kissing-numbers',)
+
+
+def audit_order(audits):
+    return sorted(audits, key=lambda j: (0 if j.get('table') in AUDIT_FIRST else 1, j.get('posted') or ''))
+
+
 def pending_jobs():
     """Every Lean computation waiting at every table, with what the site says about it."""
     jobs, built_today = [], 0
+    AUDITS.clear()
     for slug in tables():
         for lang in ('lean', 'python') if python_image() else ('lean',):
             # pinned=1: this runner fetches pinned data files, so the site offers the jobs that read them (site build 1122l).
-            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100&pinned=1', timeout=PENDING_TIMEOUT)
+            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100&pinned=1{"&audit=1" if lang == "lean" and AUDITS_PER_RUN > 0 else ""}', timeout=PENDING_TIMEOUT)
             if st != 200:
                 print(f'{slug}: pending {lang} list unavailable ({st}{": " + j["error"] if j.get("error") else ""})', file=sys.stderr); continue
             # Site build 1122ii: an answer stops at about 6 MB of code; the rest wait for the next call.
@@ -957,13 +987,17 @@ def pending_jobs():
             TABLE_BUILT[slug] = max(TABLE_BUILT.get(slug, 0), int(j.get('runner_builds_today_table') or 0))
             for job in j.get('pending', []):
                 if job.get('language') == lang: jobs.append(dict(job, table=slug))
+            for job in j.get('audits', []) if lang == 'lean' else []:
+                AUDITS.append(dict(job, table=slug))
     return jobs, built_today
 
 
 def plan():
     """Which images the waiting jobs need (for the workflow, so it builds only those)."""
     jobs, built_today = pending_jobs()
-    need = sorted({k for k in ((python_image() if j.get('language') == 'python' else choose_image(j.get('code', ''), j.get('toolchain_requested'), j.get('mathlib'))[0]) for j in jobs) if k})
+    # Site build 1201z: audits need their images too, and count as work, within the run's limit for them.
+    audits = audit_order(AUDITS)[:AUDITS_PER_RUN] if built_today < int(os.environ.get('RUNNER_DAILY_CAP', '50')) else []
+    need = sorted({k for k in ((python_image() if j.get('language') == 'python' else choose_image(j.get('code', ''), j.get('toolchain_requested'), j.get('mathlib'))[0]) for j in jobs + audits) if k})
     # Site build 1201b: scored jobs count too (peeked, not claimed), so a run with no Lean work still runs them.
     scored = 0
     token = os.environ.get('RUNNER_TOKEN', '')
@@ -971,7 +1005,7 @@ def plan():
         st, j = http('GET', '/api/work/scored-pending?peek=1', token=token)
         if st == 200 and isinstance(j, dict): scored = int(j.get('waiting') or 0)
     if scored and python_image() and python_image() not in need: need = sorted(need + [python_image()])
-    print(json.dumps({'jobs': len(jobs) + scored, 'images': need, 'built_today': built_today, 'scored': scored}))
+    print(json.dumps({'jobs': len(jobs) + scored + len(audits), 'images': need, 'built_today': built_today, 'scored': scored, 'audits': len(audits)}))
     # Site build 1117t (handoff 28, item 1): every run reports that it started, even with nothing to build, so the site
     # can tell an idle runner from one that didn't run (GitHub skips scheduled runs when it is busy).
     heartbeat(os.environ.get('RUNNER_TOKEN', ''), False, 'plan', waiting=len(jobs), built_today=built_today,
@@ -1049,6 +1083,30 @@ def loop(dry_run, max_jobs, only_images=None):
             print(json.dumps(body, indent=1, ensure_ascii=False)); continue
         st, r = http('POST', f'/api/work/{slug}/{pid}/run-result', body, token)
         print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:400]}', flush=True)
+    # Audits, after the run's own jobs (site build 1201z).
+    audited = 0
+    for job in audit_order(AUDITS):
+        if audited >= AUDITS_PER_RUN or built >= left or time.monotonic() - began > RUN_START_BUDGET: break
+        slug, pid, code = job['table'], job['post_id'], job.get('code', '')
+        if hashlib.sha256(code.encode('utf-8')).hexdigest() != job.get('code_sha256'):
+            print(f"{slug} #{pid}: audit skipped: the code doesn't match its hash", file=sys.stderr); continue
+        key = choose_image(code, job.get('toolchain_requested'), job.get('mathlib'))[0]
+        if not key or (only_images is not None and key not in only_images): continue
+        if TABLE_BUILT.get(slug, 0) + by_table.get(slug, 0) >= tcap: continue
+        print(f'{slug} #{pid}: auditing (built again for its non-vacuity report)', flush=True)
+        try:
+            rec = check(code, job.get('toolchain_requested'), job.get('mathlib'), job.get('imports'), job.get('data'))
+        except Exception as e:
+            print(f'{slug} #{pid}: audit fault: {type(e).__name__}: {str(e)[:200]}', file=sys.stderr); continue
+        built += 1; by_table[slug] = by_table.get(slug, 0) + 1; audited += 1
+        if rec.get('result') != 'passed':
+            # The same code passed before; a different answer now is the runner's to look into, not the entry's.
+            print(f"{slug} #{pid}: audit build didn't pass this time ({rec.get('result')}: {rec.get('reason')}); nothing posted", file=sys.stderr); continue
+        body = {'code_sha256': rec['code_sha256'], 'theorems': [{'name': t['name'], 'nonvacuity': t['nonvacuity']} for t in rec.get('theorems', []) if t.get('nonvacuity')]}
+        print(f"{slug} #{pid}: non-vacuity {json.dumps({t['name']: t['nonvacuity']['result'] for t in body['theorems']}, ensure_ascii=False)[:300]}", flush=True)
+        if dry_run: continue
+        st, r = http('POST', f'/api/work/{slug}/{pid}/run-audit', body, token)
+        print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:300]}', flush=True)
     run_scored(token, dry_run)
     heartbeat(token, dry_run, 'end', waiting=max(0, len(jobs) - ran) + sum(MORE_WAITING.values()), built_today=built_today + built, daily_cap=cap, table_cap=tcap, max_per_run=max_jobs, built_this_run=built, python_seconds=int(py_spent))
     prune_cache()
