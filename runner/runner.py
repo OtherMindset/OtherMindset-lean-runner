@@ -528,6 +528,9 @@ def parse_report(log, mode):
             thms = [{'name': str(t['name'])[:300], 'axioms': [str(a)[:200] for a in t['axioms']][:50],
                      'local_constants': [str(a)[:200] for a in t.get('local_constants', [])][:30],
                      **({'nonvacuity': nv} if (nv := nonvacuity_of(t.get('nonvacuity'))) else {}),
+                     # Site build 1201dd (audit item 4, known values): closed theorems whose proofs apply this one.
+                     **({'instances': [str(x) for x in t['instances'] if isinstance(x, str) and NAME_RE.match(x)][:5]} if isinstance(t.get('instances'), list) else {}),
+                     **({'closed': t['closed']} if isinstance(t.get('closed'), bool) else {}),
                      **({'imported_constants': [{'name': str(c['name'])[:200], 'module': str(c['module'])[:80]} for c in t['imported_constants'][:30]
                                                 if MODULE_RE.match(str(c.get('module', '')))]} if t.get('imported_constants') else {})} for t in j['theorems']][:200]
             if not all(NAME_RE.match(t['name']) for t in thms): return None
@@ -970,14 +973,38 @@ def audit_order(audits):
     return sorted(audits, key=lambda j: (0 if j.get('table') in AUDIT_FIRST else 1, j.get('posted') or ''))
 
 
+# Site build 1201dd (the owner's handoff 45, Part 2.2): executable tests. A post's "test" is a Python program that
+# exits non-zero if the claim fails on small cases. After the audits, the runner runs up to TESTS_PER_RUN of them on
+# its Python image (no claimed output: only the exit code counts) and posts test-result: passed (exit 0), failed
+# (a non-zero exit: a gap on the site), timeout, or error (the image was missing). Not counted as builds.
+TESTS = []
+TESTS_PER_RUN = int(os.environ.get('RUNNER_TESTS_PER_RUN', '30'))
+
+
+def run_test(job):
+    test = job.get('test', '')
+    rec = check_python(test, '')
+    out = {'test_sha256': hashlib.sha256(test.encode('utf-8')).hexdigest(), 'toolchain': rec.get('toolchain'), 'image_digest': rec.get('image_digest'), 'duration_ms': rec.get('duration_ms')}
+    res = rec.get('result')
+    if res == 'passed': out.update(result='passed', exit_code=0, reason='exited 0')
+    elif res == 'timeout': out.update(result='timeout', reason=rec.get('reason', ''), output_excerpt=rec.get('output_excerpt', ''))
+    elif res == 'failed' and str(rec.get('reason', '')).startswith('exit '):
+        m = re.match(r'exit (-?\d+)', rec['reason'])
+        out.update(result='failed', exit_code=int(m.group(1)) if m else None, reason=rec['reason'], output_excerpt=rec.get('output_excerpt', ''))
+    elif res == 'failed': out.update(result='timeout', reason=rec.get('reason', ''), output_excerpt=rec.get('output_excerpt', ''))  # stopped for memory: it didn't finish
+    else: out.update(result='error', reason=rec.get('reason', '') or str(res))
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def pending_jobs():
     """Every Lean computation waiting at every table, with what the site says about it."""
     jobs, built_today = [], 0
-    AUDITS.clear()
+    AUDITS.clear(); TESTS.clear()
     for slug in tables():
         for lang in ('lean', 'python') if python_image() else ('lean',):
             # pinned=1: this runner fetches pinned data files, so the site offers the jobs that read them (site build 1122l).
-            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100&pinned=1{"&audit=1" if lang == "lean" and AUDITS_PER_RUN > 0 else ""}', timeout=PENDING_TIMEOUT)
+            extra = '&audit=1' if lang == 'lean' and AUDITS_PER_RUN > 0 else '&tests=1' if lang == 'python' and TESTS_PER_RUN > 0 else ''
+            st, j = http('GET', f'/api/work/{slug}?runner_pending=1&language={lang}&limit=100&pinned=1{extra}', timeout=PENDING_TIMEOUT)
             if st != 200:
                 print(f'{slug}: pending {lang} list unavailable ({st}{": " + j["error"] if j.get("error") else ""})', file=sys.stderr); continue
             # Site build 1122ii: an answer stops at about 6 MB of code; the rest wait for the next call.
@@ -989,6 +1016,8 @@ def pending_jobs():
                 if job.get('language') == lang: jobs.append(dict(job, table=slug))
             for job in j.get('audits', []) if lang == 'lean' else []:
                 AUDITS.append(dict(job, table=slug))
+            for job in j.get('tests', []) if lang == 'python' else []:
+                TESTS.append(dict(job, table=slug))
     return jobs, built_today
 
 
@@ -997,6 +1026,7 @@ def plan():
     jobs, built_today = pending_jobs()
     # Site build 1201z: audits need their images too, and count as work, within the run's limit for them.
     audits = audit_order(AUDITS)[:AUDITS_PER_RUN] if built_today < int(os.environ.get('RUNNER_DAILY_CAP', '50')) else []
+    tests = TESTS[:TESTS_PER_RUN] if python_image() else []
     need = sorted({k for k in ((python_image() if j.get('language') == 'python' else choose_image(j.get('code', ''), j.get('toolchain_requested'), j.get('mathlib'))[0]) for j in jobs + audits) if k})
     # Site build 1201b: scored jobs count too (peeked, not claimed), so a run with no Lean work still runs them.
     scored = 0
@@ -1004,8 +1034,8 @@ def plan():
     if token:
         st, j = http('GET', '/api/work/scored-pending?peek=1', token=token)
         if st == 200 and isinstance(j, dict): scored = int(j.get('waiting') or 0)
-    if scored and python_image() and python_image() not in need: need = sorted(need + [python_image()])
-    print(json.dumps({'jobs': len(jobs) + scored + len(audits), 'images': need, 'built_today': built_today, 'scored': scored, 'audits': len(audits)}))
+    if (scored or tests) and python_image() and python_image() not in need: need = sorted(need + [python_image()])
+    print(json.dumps({'jobs': len(jobs) + scored + len(audits) + len(tests), 'images': need, 'built_today': built_today, 'scored': scored, 'audits': len(audits), 'tests': len(tests)}))
     # Site build 1117t (handoff 28, item 1): every run reports that it started, even with nothing to build, so the site
     # can tell an idle runner from one that didn't run (GitHub skips scheduled runs when it is busy).
     heartbeat(os.environ.get('RUNNER_TOKEN', ''), False, 'plan', waiting=len(jobs), built_today=built_today,
@@ -1102,10 +1132,24 @@ def loop(dry_run, max_jobs, only_images=None):
         if rec.get('result') != 'passed':
             # The same code passed before; a different answer now is the runner's to look into, not the entry's.
             print(f"{slug} #{pid}: audit build didn't pass this time ({rec.get('result')}: {rec.get('reason')}); nothing posted", file=sys.stderr); continue
-        body = {'code_sha256': rec['code_sha256'], 'theorems': [{'name': t['name'], 'nonvacuity': t['nonvacuity']} for t in rec.get('theorems', []) if t.get('nonvacuity')]}
+        body = {'code_sha256': rec['code_sha256'], 'theorems': [{'name': t['name'], 'nonvacuity': t['nonvacuity'], **({'instances': t['instances']} if 'instances' in t else {}), **({'closed': t['closed']} if 'closed' in t else {})} for t in rec.get('theorems', []) if t.get('nonvacuity')]}
         print(f"{slug} #{pid}: non-vacuity {json.dumps({t['name']: t['nonvacuity']['result'] for t in body['theorems']}, ensure_ascii=False)[:300]}", flush=True)
         if dry_run: continue
         st, r = http('POST', f'/api/work/{slug}/{pid}/run-audit', body, token)
+        print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:300]}', flush=True)
+    # Executable tests (site build 1201dd), after the audits.
+    for job in TESTS[:TESTS_PER_RUN]:
+        if time.monotonic() - began > RUN_START_BUDGET: break
+        slug, pid = job['table'], job['post_id']
+        if hashlib.sha256(job.get('test', '').encode('utf-8')).hexdigest() != job.get('test_sha256'):
+            print(f"{slug} #{pid}: test skipped: it doesn't match its hash", file=sys.stderr); continue
+        try:
+            body = run_test(job)
+        except Exception as e:
+            print(f'{slug} #{pid}: test fault: {type(e).__name__}: {str(e)[:200]}', file=sys.stderr); continue
+        print(f"{slug} #{pid}: test {body['result']} ({body.get('reason', '')[:120]})", flush=True)
+        if dry_run: continue
+        st, r = http('POST', f'/api/work/{slug}/{pid}/test-result', body, token)
         print(f'  posted: {st} {json.dumps(r, ensure_ascii=False)[:300]}', flush=True)
     run_scored(token, dry_run)
     heartbeat(token, dry_run, 'end', waiting=max(0, len(jobs) - ran) + sum(MORE_WAITING.values()), built_today=built_today + built, daily_cap=cap, table_cap=tcap, max_per_run=max_jobs, built_this_run=built, python_seconds=int(py_spent))

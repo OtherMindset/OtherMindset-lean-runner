@@ -33,10 +33,21 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
    name), `unwitnessed`, or `error`. A statement like `∀ p q : Prop, p ∧ q → q ∧ p` has a hypothesis (`p ∧ q`), so it
    needs a witness too. The site shows this as item 3 of a machine-checked entry's audit.
 
+7. **Known values** (site build 1201dd, handoff 45 Part 3 item 4; reported, never a reason to fail). Each theorem's
+   `instances`: up to five theorems of the same module with no binders (`closed: true`, a single case) whose proofs
+   use it, i.e. it applied to a concrete case. The site's audit item 4 passes when every theorem the entry rests on
+   is closed or has an instance.
+
+**Executable tests** (site build 1201dd, Part 2.2). With `&tests=1` the Python pending answer lists posts' `test`
+programs. After the audits, the runner runs up to `RUNNER_TESTS_PER_RUN` (default 30) on the Python image, with no
+claimed output (only the exit code counts), and posts `/api/work/{table}/{id}/test-result`: `passed` (exit 0),
+`failed` (non-zero: a gap on the site), `timeout` (stopped at the time or memory limit), or `error`. Tests don't count
+as Lean builds (`tests/test_tests.py`).
+
 **Audits** (site build 1201z). Lean results passed before non-vacuity was reported, and cited by a machine-checked
 entry, come back in the pending answer as `audits` (asked for with `&audit=1`). After the run's own jobs, the runner
 builds up to `RUNNER_AUDITS_PER_RUN` (default 10) of them again, the kissing-number table's first, within the daily and
-per-table caps, and posts only each theorem's non-vacuity to `/api/work/{table}/{id}/run-audit`. The passing result is
+per-table caps, and posts only each theorem's non-vacuity (and, from 1201dd, its instances) to `/api/work/{table}/{id}/run-audit`. The passing result is
 never replaced, so no entry's status moves; an audit whose build doesn't pass this time posts nothing
 (`tests/test_audit.py`).
 

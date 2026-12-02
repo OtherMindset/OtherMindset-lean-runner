@@ -257,7 +257,9 @@
    "vacuous": "unwitnessed",
    "two_hyps": "witnessed",
    "two_hyps_w": "no_hypotheses",
-   "closed": "no_hypotheses"
+   "closed": "no_hypotheses",
+   "sq_formula": "no_hypotheses",
+   "sq_three": "no_hypotheses"
   }
  },
  "nonvacuity.lean@4.35": {
@@ -270,7 +272,9 @@
    "vacuous": "unwitnessed",
    "two_hyps": "witnessed",
    "two_hyps_w": "no_hypotheses",
-   "closed": "no_hypotheses"
+   "closed": "no_hypotheses",
+   "sq_formula": "no_hypotheses",
+   "sq_three": "no_hypotheses"
   }
  }
 }
