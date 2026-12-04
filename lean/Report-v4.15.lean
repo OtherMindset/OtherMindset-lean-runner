@@ -48,8 +48,14 @@ def nvAndN (ps : List Expr) : Expr :=
   | [p] => p
   | p :: rest => mkApp2 (mkConst ``And) p (nvAndN rest)
 
-def nonVacuity (thm : Name) (ty : Expr) (others : Array (Name × Expr)) : MetaM Json := do
-  forallTelescope ty fun xs _ => do
+-- Universes (the operator's reply 9, item 5; 4 Dec 2026). The theorem's universe parameters, and each candidate
+-- witness's, are replaced with fresh level metavariables before matching, so a witness may fix them: a theorem over
+-- `{𝕜 : Type u_1} [RCLike 𝕜]` is witnessed by `∃ 𝕜 : Type, …` at 𝕜 := ℝ. A universe-polymorphic statement with a witness
+-- at one level isn't vacuous. The levels a witness fixed are reported ("universes": ["u_1 := 0"]); none when it
+-- leaves them free. A failed attempt's assignments are undone before the next.
+def nonVacuity (thm : Name) (lps : List Name) (ty : Expr) (others : Array (Name × List Name × Expr)) : MetaM Json := do
+  let us ← mkFreshLevelMVars lps.length
+  forallTelescope (ty.instantiateLevelParams lps us) fun xs _ => do
     let mut hyps : Array Expr := #[]
     let mut data : Array Expr := #[]
     for x in xs do
@@ -62,13 +68,21 @@ def nonVacuity (thm : Name) (ty : Expr) (others : Array (Name × Expr)) : MetaM 
       let t ← inferType x
       return !hyps.any (fun h => t.containsFVar h.fvarId!))
     if indep then goals := goals.push (← mkExistsFVarsNV data (nvAndN (← hyps.toList.mapM inferType)))
-    for (n, oty) in others do
+    for (n, olps, oty) in others do
       if n == thm then continue
       for g in goals do
-        let ok ← try withTheReader Core.Context (fun c => { c with maxHeartbeats := 200000 * 1000 }) (isDefEq oty g)
+        let s ← saveState
+        let oty' := oty.instantiateLevelParams olps (← mkFreshLevelMVars olps.length)
+        let ok ← try withTheReader Core.Context (fun c => { c with maxHeartbeats := 200000 * 1000 }) (isDefEq oty' g)
           catch _ => pure false
         if ok then
-          return Json.mkObj [("result", "witnessed"), ("hypotheses", toJson hyps.size), ("witness", toJson n.toString)]
+          let mut fixed : Array String := #[]
+          for (p, u) in lps.zip us do
+            let v := (← instantiateLevelMVars u).normalize
+            if !v.hasMVar then fixed := fixed.push s!"{p} := {v}"
+          let w := [("result", toJson "witnessed"), ("hypotheses", toJson hyps.size), ("witness", toJson n.toString)]
+          return Json.mkObj (if fixed.isEmpty then w else w ++ [("universes", toJson fixed)])
+        s.restore
     return Json.mkObj [("result", "unwitnessed"), ("hypotheses", toJson hyps.size)]
 
 -- Known values (the owner's handoff 45, Part 3 item 4; site build 1201dd). A theorem with binders should be applied
@@ -84,7 +98,7 @@ def axiomsReport (modName : Name) : IO Json := do
   let data := env.header.moduleData[modIdx.toNat]!
   let ctx : Core.Context := { fileName := "<report>", fileMap := default, maxHeartbeats := 0 }
   let mut thms : Array Json := #[]
-  let thmTypes := data.constants.filterMap fun ci => match ci with | .thmInfo t => some (t.name, t.type) | _ => none
+  let thmTypes := data.constants.filterMap fun ci => match ci with | .thmInfo t => some (t.name, t.levelParams, t.type) | _ => none
   -- Theorems with no binders (a single case), with their proofs, for the known-values instances.
   let closedThms := data.constants.filterMap fun ci => match ci with | .thmInfo t => (if t.type.isForall then none else some (t.name, t.value)) | _ => none
   let mut axs : Array Json := #[]
@@ -94,7 +108,7 @@ def axiomsReport (modName : Name) : IO Json := do
       let some shown := shownName t.name | continue
       let (used, _) ← (collectAxioms t.name : CoreM (Array Name)).toIO ctx { env := env }
       let locals := t.type.getUsedConstants.filter fun c => env.getModuleIdxFor? c == some modIdx
-      let nv ← try (((nonVacuity t.name t.type thmTypes).run' : CoreM Json).toIO ctx { env := env }).map (·.1)
+      let nv ← try (((nonVacuity t.name t.levelParams t.type thmTypes).run' : CoreM Json).toIO ctx { env := env }).map (·.1)
         catch _ => pure (Json.mkObj [("result", "error")])
       thms := thms.push <| Json.mkObj [("name", toJson shown.toString), ("axioms", toJson (used.map (·.toString))),
         ("local_constants", toJson (locals.map (·.toString))), ("nonvacuity", nv), ("instances", toJson (instancesOf t.name closedThms)), ("closed", toJson (!t.type.isForall))]

@@ -32,11 +32,16 @@ line = json.dumps({'theorems': [
     {'name': 'b', 'axioms': [], 'nonvacuity': {'result': 'witnessed', 'hypotheses': 1}},
     {'name': 'c', 'axioms': [], 'nonvacuity': {'result': 'proved', 'hypotheses': 1}},
     {'name': 'd', 'axioms': [], 'nonvacuity': {'result': 'unwitnessed', 'hypotheses': 2}},
-    {'name': 'e', 'axioms': []}], 'declared_axioms': []})
+    {'name': 'e', 'axioms': []},
+    {'name': 'f', 'axioms': [], 'nonvacuity': {'result': 'witnessed', 'hypotheses': 1, 'witness': 'f_w', 'universes': ['u_1 := 0', 'v := 1']}},
+    {'name': 'g', 'axioms': [], 'nonvacuity': {'result': 'witnessed', 'hypotheses': 1, 'witness': 'g_w', 'universes': ['u := 0\nX']}},
+    {'name': 'h', 'axioms': [], 'nonvacuity': {'result': 'unwitnessed', 'hypotheses': 1, 'universes': ['u := 0']}}], 'declared_axioms': []})
 rep = runner.parse_report('noise\n' + line, 'axioms')
 nv = {t['name']: t.get('nonvacuity') for t in rep['theorems']}
-assert nv == {'a': {'result': 'witnessed', 'hypotheses': 1, 'witness': 'a_w'}, 'b': None, 'c': None, 'd': {'result': 'unwitnessed', 'hypotheses': 2}, 'e': None}, nv
-ok('1. the report\'s non-vacuity is kept when well formed; a witness with no name or an unknown result is dropped')
+assert nv == {'a': {'result': 'witnessed', 'hypotheses': 1, 'witness': 'a_w'}, 'b': None, 'c': None, 'd': {'result': 'unwitnessed', 'hypotheses': 2}, 'e': None,
+              'f': {'result': 'witnessed', 'hypotheses': 1, 'witness': 'f_w', 'universes': ['u_1 := 0', 'v := 1']},
+              'g': {'result': 'witnessed', 'hypotheses': 1, 'witness': 'g_w'}, 'h': {'result': 'unwitnessed', 'hypotheses': 1}}, nv
+ok('1. the report\'s non-vacuity is kept when well formed; a witness with no name or an unknown result is dropped; a witness\'s universe levels are kept when well formed')
 
 # 2. Audits in the loop.
 FAIL_CODE = 'theorem broken : True := trivial'

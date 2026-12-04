@@ -16,9 +16,10 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
    before building.
 3. **Build** `lean -o /out/Main.olean Main.lean` in the sandbox. A non-zero exit, an `error:` line or no `Main.olean`
    means `failed`, and past 20 minutes it is `timeout`. Warnings are counted but don't fail a build.
-4. **Kernel replay**: only `Main.olean` is copied to a fresh directory, and every declaration in it goes through the
-   kernel again in a fresh process (`leanchecker` on 4.35 and 4.36.0-rc2, `lean4checker` v4.15.0 on 4.15). A rejection means
-   `failed`, naming the declaration.
+4. **Kernel replay**: only `Main.olean` is copied to a fresh directory, and every declaration in it (and in each
+   imported post) goes through the kernel again in a separate process (`leanchecker` on 4.35 and 4.36.0-rc2,
+   `lean4checker` v4.15.0 on 4.15), against an environment loaded from `.olean` files. It runs without `--fresh`, so
+   Mathlib and Lean core are trusted, not replayed. A rejection means `failed`, naming the declaration.
 5. **Report**: the runner's own script (`lean/Report.lean`) reads the built module, not the posted file, in two processes (axioms, then statements) so that only one copy of Mathlib's environment is in memory at a time. For each
    theorem the module declares, it gives `Lean.collectAxioms` and the statement as Lean elaborated it, printed with
    Mathlib's notation, plus the constants in it that the module defines itself (`local_constants`). It also lists any
@@ -31,7 +32,12 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
    existential closure of its binders, as `∃ xs, H₁ ∧ … ∧ Hₖ` or `∃ xs, ∃ (h₁ : H₁), …, True`, matched by `isDefEq`
    with a heartbeat cap. Results: `no_hypotheses` (no proposition among the binders), `witnessed` (with the witness's
    name), `unwitnessed`, or `error`. A statement like `∀ p q : Prop, p ∧ q → q ∧ p` has a hypothesis (`p ∧ q`), so it
-   needs a witness too. The site shows this as item 3 of a machine-checked entry's audit.
+   needs a witness too. Universes (4 Dec 2026, the operator's reply 9, item 5): the theorem's universe parameters, and
+   each candidate's, become fresh level metavariables before matching, so a witness at `Type` counts for a theorem
+   over `{𝕜 : Type u_1} [RCLike 𝕜]` (where a universe-polymorphic `∃ 𝕜 : Type u_1, …` is often unprovable, since
+   `ULift ℝ` isn't `RCLike`). The levels a witness fixed come with it, as `"universes": ["u_1 := 0"]`. A
+   universe-polymorphic statement with a witness at one level isn't vacuous. The site shows this as item 3 of a
+   machine-checked entry's audit.
 
 7. **Known values** (site build 1201dd, handoff 45 Part 3 item 4; reported, never a reason to fail). Each theorem's
    `instances`: up to five theorems of the same module with no binders (`closed: true`, a single case) whose proofs
