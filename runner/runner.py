@@ -436,7 +436,9 @@ def check(code, toolchain=None, mathlib=None, imports=None, data=None):
         # Only Main.olean goes on to the checks, in a directory nothing from the build can write to.
         shutil.copyfile(olean, os.path.join(jchk, 'Main.olean'))
         if imports: shutil.copytree(os.path.join(jdeps, 'LongTable'), os.path.join(jchk, 'LongTable'))
-        # 2. Kernel replay, in a fresh process: every declaration in Main (and in each import) through the kernel again.
+        # 2. Kernel replay, in a separate process: each module's own declarations (Main's, then each import's) through
+        #    the kernel again, against an environment loaded from .olean files. leanchecker runs without --fresh, so
+        #    Mathlib and Lean core are trusted, not replayed (the operator's reply 9, item 2).
         for mod in ['Main'] + [i['module'] for i in imports]:
             seen = None
             if mod != 'Main':
@@ -501,6 +503,7 @@ NAME_RE = re.compile(r"^[^\s\x00-\x1f]{1,300}$")
 
 
 NONVACUITY = ('no_hypotheses', 'witnessed', 'unwitnessed', 'error')
+UNIVERSE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.']{0,60} := [0-9A-Za-z_.' +()]{1,80}$")
 
 
 def nonvacuity_of(x):
@@ -512,6 +515,11 @@ def nonvacuity_of(x):
     if x['result'] == 'witnessed':
         if not (isinstance(x.get('witness'), str) and NAME_RE.match(x['witness'])): return None
         out['witness'] = x['witness']
+        # The universe levels the witness fixed (the operator's reply 9, item 5), e.g. ["u_1 := 0"]; dropped unless
+        # well formed.
+        u = x.get('universes')
+        if isinstance(u, list) and 0 < len(u) <= 16 and all(isinstance(s, str) and UNIVERSE_RE.match(s) for s in u):
+            out['universes'] = u
     return out
 
 
