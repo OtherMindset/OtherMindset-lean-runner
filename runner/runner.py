@@ -473,7 +473,9 @@ def check(code, toolchain=None, mathlib=None, imports=None, data=None):
         report = reports['axioms']
         stmts = reports['statements']
         thms = [dict(t, statement=stmts.get(t['name'], '')) for t in report['theorems']]
+        trim_closures(thms)
         rec['theorems'] = thms
+        if report.get('declarations') is not None: rec['declarations'] = report['declarations']   # site build 1217a (B1)
         rec['axioms'] = sorted({a for t in thms for a in t['axioms']})
         rec['sorry_found'] = any('sorryAx' in t['axioms'] for t in thms)
         for t in thms:
@@ -523,6 +525,36 @@ def nonvacuity_of(x):
     return out
 
 
+DECL_KINDS = ('theorem', 'definition', 'instance', 'structure', 'class', 'inductive', 'opaque', 'axiom')
+LIB_MODULE_RE = re.compile(r'^[A-Z][A-Za-z0-9_.\']{0,120}$')
+
+
+def named_list(items, cap, table=False):
+    """[{name, module}] from the report, strictly checked: a table module is Main (this file) or a post's module."""
+    out = []
+    for c in items[:cap]:
+        if not isinstance(c, dict): continue
+        n, m = str(c.get('name', ''))[:300], str(c.get('module', ''))[:120]
+        if not NAME_RE.match(n): continue
+        if table and not (m == 'Main' or MODULE_RE.match(m)): continue
+        if not table and not LIB_MODULE_RE.match(m): continue
+        out.append({'name': n, 'module': m})
+    return out
+
+
+CLOSURE_TOTAL = 6000   # entries of statement_closure and library_constants in one record (the site keeps as many)
+
+
+def trim_closures(thms):
+    """Keeps the whole record's closures within CLOSURE_TOTAL entries, in theorem order; the site says when it cut."""
+    left = CLOSURE_TOTAL
+    for t in thms:
+        for k in ('statement_closure', 'library_constants'):
+            if k in t:
+                t[k] = t[k][:max(0, left)]
+                left -= len(t[k])
+
+
 def parse_report(log, mode):
     """A report's last JSON line, strictly checked (it came out of a process that loaded the untrusted module)."""
     for line in reversed(log.splitlines()):
@@ -540,9 +572,16 @@ def parse_report(log, mode):
                      **({'instances': [str(x) for x in t['instances'] if isinstance(x, str) and NAME_RE.match(x)][:5]} if isinstance(t.get('instances'), list) else {}),
                      **({'closed': t['closed']} if isinstance(t.get('closed'), bool) else {}),
                      **({'imported_constants': [{'name': str(c['name'])[:200], 'module': str(c['module'])[:80]} for c in t['imported_constants'][:30]
-                                                if MODULE_RE.match(str(c.get('module', '')))]} if t.get('imported_constants') else {})} for t in j['theorems']][:200]
+                                                if MODULE_RE.match(str(c.get('module', '')))]} if t.get('imported_constants') else {}),
+                     # Site build 1217a (the handoff of 17 Dec, A2 and C1): what the statement rests on, transitively
+                     # through this file's and its imports' declarations, and the library constants it names.
+                     **({'statement_closure': named_list(t['statement_closure'], 300, table=True)} if isinstance(t.get('statement_closure'), list) else {}),
+                     **({'library_constants': named_list(t['library_constants'], 150)} if isinstance(t.get('library_constants'), list) else {})} for t in j['theorems']][:200]
             if not all(NAME_RE.match(t['name']) for t in thms): return None
-            return {'theorems': thms, 'declared_axioms': [str(a)[:200] for a in j['declared_axioms']][:50]}
+            decls = [{'name': str(d['name'])[:300], 'kind': d['kind']} for d in (j.get('declarations') or [])[:500]
+                     if isinstance(d, dict) and d.get('kind') in DECL_KINDS and NAME_RE.match(str(d.get('name', '')))]
+            return {'theorems': thms, 'declared_axioms': [str(a)[:200] for a in j['declared_axioms']][:50],
+                    **({'declarations': decls} if j.get('declarations') is not None else {})}
         except (KeyError, TypeError, AttributeError):
             return None
     return None
