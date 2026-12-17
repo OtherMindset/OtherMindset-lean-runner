@@ -1,7 +1,7 @@
 # Lean 4.36.0-rc2 with Mathlib master at commit 2bf9a6d77818e92a0c37587f1102cc7eddd296f2 (its lean-toolchain is
 # leanprover/lean4:v4.36.0-rc2), from Mathlib's prebuilt cache. The Yang–Mills table's Lean files were built on it.
 # The toolchain ships leanchecker for the kernel replay. Built with network access; builds then run with none.
-FROM ubuntu:24.04
+FROM mirror.gcr.io/library/ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl zstd git && rm -rf /var/lib/apt/lists/*
 ARG LEAN_URL=https://github.com/leanprover/lean4/releases/download/v4.36.0-rc2/lean-4.36.0-rc2-linux.tar.zst
 ARG LEAN_SHA256=0a0a3208617e9eab92f1041efa83ad94d405e69d172fb654a62dbfa9fbc5313b

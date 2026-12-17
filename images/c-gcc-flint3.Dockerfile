@@ -2,7 +2,7 @@
 # Arb), from Ubuntu 24.04's packages. It only compiles and runs: the containers have no network, a read-only root and
 # no capabilities (runner.py run_box). The versions are recorded at build time in /opt/runner/versions.json, and each
 # result carries them, with the compile command.
-FROM ubuntu:24.04
+FROM mirror.gcr.io/library/ubuntu:24.04
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc g++ libc6-dev libgmp-dev libmpfr-dev libflint-dev \
  && rm -rf /var/lib/apt/lists/* \

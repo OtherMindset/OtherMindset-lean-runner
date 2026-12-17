@@ -1,6 +1,6 @@
 # Lean 4.35.0 with Mathlib v4.35.0 (commit 56a005855ea17e0b0958f73ec801ae140b0a1679) from Mathlib's prebuilt cache.
 # The toolchain ships leanchecker for the kernel replay. Built with network access; builds then run with none.
-FROM ubuntu:24.04
+FROM mirror.gcr.io/library/ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl zstd git && rm -rf /var/lib/apt/lists/*
 ARG LEAN_URL=https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst
 ARG LEAN_SHA256=7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
