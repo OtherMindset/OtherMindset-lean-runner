@@ -38,6 +38,17 @@ Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` reposit
    `ULift ℝ` isn't `RCLike`). The levels a witness fixed come with it, as `"universes": ["u_1 := 0"]`. A
    universe-polymorphic statement with a witness at one level isn't vacuous. The site shows this as item 3 of a
    machine-checked entry's audit.
+7. **Declarations and statement closure** (site build 1217a, the coordinating session's handoff of 17 Dec 2026,
+   items B1, A2 and C1; reported, never a reason to fail). The axioms report also lists every declaration the module
+   adds, with its kind (`theorem`, `definition`, `instance`, `structure`, `class`, `inductive`, `opaque`, `axiom`;
+   projections, constructors, recursors and other generated names are left out), and for each theorem its
+   `statement_closure`: the declarations of the module and of the posts it imports that the statement rests on,
+   transitively through types, definitions and constructors (never through proofs), each with its module (`Main` for
+   the file itself), and its `library_constants` (the Mathlib and core constants named along the way). Classes and
+   instances are told apart by reading the class and instance extensions' records stored in the compiled modules, as
+   data: no extension is loaded and no initializer runs. The runner keeps the closures of one record within 6,000
+   entries, and the site keeps as many. The site uses them to let a ledger entry name a definition or an instance, to
+   show a theorem's statement-audit frontier, and to send a statement check the source of what the statement uses.
 
 7. **Known values** (site build 1201dd, handoff 45 Part 3 item 4; reported, never a reason to fail). Each theorem's
    `instances`: up to five theorems of the same module with no binders (`closed: true`, a single case) whose proofs

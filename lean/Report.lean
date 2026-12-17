@@ -89,11 +89,94 @@ def nonVacuity (thm : Name) (lps : List Name) (ty : Expr) (others : Array (Name 
 def instancesOf (thm : Name) (closedThms : Array (Name × Expr)) : Array String :=
   (closedThms.filter fun (n, v) => n != thm && v.getUsedConstants.contains thm).toList.take 5 |>.toArray.map (·.1.toString)
 
-def axiomsReport (modName : Name) : IO Json := do
+-- Declarations and statement closure (site build 1217a, the coordinating session's handoff of 17 Dec 2026, items
+-- B1, A2 and C1). Reported, never a reason to fail a build.
+--   declarations       every declaration the file adds, with its kind (theorem, definition, instance, structure,
+--                      class, inductive, opaque, axiom); generated ones (projections, constructors, recursors,
+--                      matchers, internal names) are left out
+--   statement_closure  for each theorem, the declarations of this file and of the posts it imports that its
+--                      statement rests on, transitively through their types and definitions (not through proofs)
+--   library_constants  for each theorem, the constants from outside the Long Table (Mathlib, core) that its
+--                      statement or that closure names, so a statement check can be sent their source
+-- Which declarations are classes and which are instances, read as data from the stored entries of the file and of
+-- the posts it imports (the class and instance extensions' records), so no extension or initializer has to run.
+unsafe def classesAndInstances (env : Environment) (modIdx : ModuleIdx) : NameSet × NameSet := Id.run do
+  let mut cls : NameSet := {}
+  let mut insts : NameSet := {}
+  for i in [0:env.header.moduleData.size] do
+    let m := env.header.moduleNames[i]!
+    if i != modIdx.toNat && !(`LongTable).isPrefixOf m then continue
+    for (ext, es) in env.header.moduleData[i]!.entries do
+      if ext == `Lean.classExtension then
+        for e in es do cls := cls.insert (unsafeCast e : ClassEntry).name
+      else if ext == `Lean.Meta.instanceExtension then
+        for e in es do
+          match (unsafeCast e : ScopedEnvExtension.Entry Meta.InstanceEntry) with
+          | .global x | .scoped _ x => if let some g := x.globalName? then insts := insts.insert g
+  return (cls, insts)
+
+def declKind (env : Environment) (ci : ConstantInfo) (ci2 : NameSet × NameSet := ({}, {})) : Option String :=
+  let n := ci.name
+  let last := match n with | .str _ s => s | _ => ""
+  let generated := ["ctorIdx", "noConfusionType", "ctorElimType", "ctorElim", "sizeOf_spec", "injEq", "inj", "eq_def", "toCtorIdx"].contains last
+    || (last.startsWith "eq_" && (last.drop 3).all Char.isDigit) || n.isInternalDetail
+  if (shownName n).isNone || generated || isAuxRecursor env n || isNoConfusion env n || (env.isProjectionFn n) then none
+  else match ci with
+    | .thmInfo _ => some "theorem"
+    | .defnInfo _ => some (if ci2.2.contains n then "instance" else "definition")
+    | .opaqueInfo _ => some (if ci2.2.contains n then "instance" else "opaque")
+    | .axiomInfo _ => some "axiom"
+    | .inductInfo _ => some (if ci2.1.contains n then "class" else if isStructure env n then "structure" else "inductive")
+    | _ => none
+
+def declarationsOf (env : Environment) (consts : Array ConstantInfo) (ci2 : NameSet × NameSet) : Array Json := Id.run do
+  let mut out : Array Json := #[]
+  for ci in consts do
+    if out.size ≥ 500 then break
+    match declKind env ci ci2 with
+    | some k => out := out.push <| Json.mkObj [("name", toJson ((shownName ci.name).getD ci.name).toString), ("kind", toJson k)]
+    | none => pure ()
+  return out
+
+-- (table declarations as (name, module), library constants as (name, module)); "Main" is this file.
+def statementClosure (env : Environment) (modIdx : ModuleIdx) (ty : Expr) (ci2 : NameSet × NameSet) : Array (Name × Name) × Array (Name × Name) := Id.run do
+  let mut seen : NameSet := {}
+  let mut todo : Array Name := ty.getUsedConstants
+  let mut table : Array (Name × Name) := #[]
+  let mut lib : Array (Name × Name) := #[]
+  for _ in [0:20000] do
+    if todo.isEmpty then break
+    let c := todo.back!
+    todo := todo.pop
+    if seen.contains c then continue
+    seen := seen.insert c
+    let some idx := env.getModuleIdxFor? c | continue
+    let m := env.header.moduleNames[idx.toNat]!
+    let isTable := idx == modIdx || (`LongTable).isPrefixOf m
+    if !isTable then
+      if lib.size < 150 && (shownName c).isSome then lib := lib.push (c, m)
+      continue
+    let some ci := env.find? c | continue
+    if table.size < 300 && (declKind env ci ci2).isSome then table := table.push (c, if idx == modIdx then `Main else m)
+    -- Onward through what the declaration means: its type, a definition's value, an inductive's constructors.
+    todo := todo ++ ci.type.getUsedConstants
+    match ci with
+    | .defnInfo d => todo := todo ++ d.value.getUsedConstants
+    | .opaqueInfo d => todo := todo ++ d.value.getUsedConstants
+    | .inductInfo d => todo := todo ++ d.ctors.toArray
+    | .ctorInfo d => todo := todo.push d.induct
+    | _ => pure ()
+  return (table, lib)
+
+def closureJson (pairs : Array (Name × Name)) : Json :=
+  Json.arr (pairs.map fun (n, m) => Json.mkObj [("name", toJson ((shownName n).getD n).toString), ("module", toJson m.toString)])
+
+unsafe def axiomsReport (modName : Name) : IO Json := do
   let env ← importModules #[{ module := modName }] {} (trustLevel := 0)
   let some modIdx := env.getModuleIdx? modName
     | throw <| IO.userError s!"module {modName} not found"
   let data := env.header.moduleData[modIdx.toNat]!
+  let kinds := classesAndInstances env modIdx
   let ctx : Core.Context := { fileName := "<report>", fileMap := default, maxHeartbeats := 0 }
   let mut thms : Array Json := #[]
   let thmTypes := data.constants.filterMap fun ci => match ci with | .thmInfo t => some (t.name, t.levelParams, t.type) | _ => none
@@ -108,11 +191,13 @@ def axiomsReport (modName : Name) : IO Json := do
       let locals := t.type.getUsedConstants.filter fun c => env.getModuleIdxFor? c == some modIdx
       let nv ← try (((nonVacuity t.name t.levelParams t.type thmTypes).run' : CoreM Json).toIO ctx { env := env }).map (·.1)
         catch _ => pure (Json.mkObj [("result", "error")])
+      let (clo, libc) := statementClosure env modIdx t.type kinds
       thms := thms.push <| Json.mkObj [("name", toJson shown.toString), ("axioms", toJson (used.map (·.toString))),
-        ("local_constants", toJson (locals.map (·.toString))), ("nonvacuity", nv), ("instances", toJson (instancesOf t.name closedThms)), ("closed", toJson (!t.type.isForall))]
+        ("local_constants", toJson (locals.map (·.toString))), ("nonvacuity", nv), ("instances", toJson (instancesOf t.name closedThms)), ("closed", toJson (!t.type.isForall)), ("statement_closure", closureJson clo), ("library_constants", closureJson libc)]
     | .axiomInfo a => axs := axs.push (toJson a.name.toString)
     | _ => pure ()
-  return Json.mkObj [("module", toJson modName.toString), ("theorems", Json.arr thms), ("declared_axioms", Json.arr axs)]
+  return Json.mkObj [("module", toJson modName.toString), ("theorems", Json.arr thms), ("declared_axioms", Json.arr axs),
+    ("declarations", Json.arr (declarationsOf env data.constants kinds))]
 
 unsafe def statementsReport (modName : Name) : IO Json := do
   let file ← findOLean modName
