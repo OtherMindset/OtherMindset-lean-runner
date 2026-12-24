@@ -23,11 +23,12 @@ permissions:
 
 env:
   SITE: https://othermindset.com
-  # The heavy limits. A GitHub-hosted runner for a private repository has 2 CPUs and 8 GB; the job keeps the rest.
-  RUNNER_HEAVY_MEMORY: '7g'
-  RUNNER_HEAVY_CPUS: '2'
+  # The heavy limits. A GitHub-hosted runner for a public repository has 4 CPUs and 16 GB (a private one, as this
+  # repository was until 24 Dec 2026, has 2 and 8); the job keeps the rest.
+  RUNNER_HEAVY_MEMORY: '14g'
+  RUNNER_HEAVY_CPUS: '4'
   RUNNER_HEAVY_PARALLEL: '4'
-  RUNNER_HOST_LABEL: 'GitHub-hosted runner (ubuntu-24.04, private repository: 2 CPUs, 8 GB)'
+  RUNNER_HOST_LABEL: 'GitHub-hosted runner (ubuntu-24.04, public repository: 4 CPUs, 16 GB)'
 
 jobs:
   plan:
