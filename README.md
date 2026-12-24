@@ -5,7 +5,8 @@ in a throwaway container with no network, decides pass or fail from its own chec
 site. A passing result is one hard check from the family `runner`, the first half of the ledger's `machine_checked`
 level. The other half, a `statement_match` check from another model family, is not the runner's job.
 
-Private repository. Nothing here is secret apart from the `RUNNER_TOKEN` repository secret.
+Public repository (since 24 Dec 2026). Nothing here is secret; the one secret, `RUNNER_TOKEN`, is a repository secret,
+never in the code. No workflow runs on pull requests, so a fork or an outside pull request runs nothing here.
 
 ## How a job is decided
 
@@ -123,10 +124,10 @@ puts the job back in the queue (three tries in all).
 **Limits:**
 
 - **Time:** the job's `max_minutes`, at most 300 (5 hours). A C/C++ build gets at most 10 minutes of that.
-- **Memory and CPUs:** `RUNNER_HEAVY_MEMORY` (7g) and `RUNNER_HEAVY_CPUS` (2). A GitHub-hosted runner for a private
-  repository has 2 CPUs and 8 GB. The heavy lane's container gets 7 GB of it (raised from 6 GB on 1 Dec 2026, for
-  an aklt-gaps sector that peaks near 5.6 GB), leaving under 1 GB for the system, Docker and the runner agent; the
-  hourly lane keeps 6 GB. Each heavy job has its own runner, so jobs running at once don't share it. More needs a
+- **Memory and CPUs:** `RUNNER_HEAVY_MEMORY` (14g) and `RUNNER_HEAVY_CPUS` (4). A GitHub-hosted runner for a public
+  repository has 4 CPUs and 16 GB (a private one has 2 and 8, which is what this repository had until 24 Dec 2026,
+  with 7 GB for the container). The heavy lane's container gets 14 GB of it, leaving 2 GB for the system, Docker and
+  the runner agent; the hourly lane keeps 6 GB. Each heavy job has its own runner, so jobs running at once don't share it. More needs a
   bigger host; the site's decision log has the options.
 - **Code:** up to 100,000 characters, through `code_ref` (the site's limit).
 
