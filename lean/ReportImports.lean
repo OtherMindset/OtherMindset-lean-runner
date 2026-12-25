@@ -113,7 +113,32 @@ def axiomsReport (modName : Name) : IO Json := do
         ("local_constants", toJson (locals.map (·.toString))), ("nonvacuity", nv), ("instances", toJson (instancesOf t.name closedThms)), ("closed", toJson (!t.type.isForall)), ("imported_constants", Json.arr imported)]
     | .axiomInfo a => axs := axs.push (toJson a.name.toString)
     | _ => pure ()
-  return Json.mkObj [("module", toJson modName.toString), ("theorems", Json.arr thms), ("declared_axioms", Json.arr axs)]
+  -- Audit companions (site build 1225d; the owner's choice, 25 Dec 2026). A file that imports an earlier post may
+  -- witness the non-vacuity of that post's theorems, or apply them to a concrete case, without restating them: for
+  -- each theorem of a directly imported LongTable.* module, this module's ∃ theorems are tried as witnesses (as above,
+  -- by definitional equality) and this module's closed theorems whose proofs use it are its instances. Only theorems
+  -- with a witness or an instance here are listed, at most 200. Reported, never a reason to fail a build.
+  let witnesses := thmTypes.filter fun (_, _, ty) => ty.isAppOf ``Exists
+  let mut aud : Array Json := #[]
+  for imp in data.imports do
+    if !(`LongTable).isPrefixOf imp.module then continue
+    let some idx := env.getModuleIdx? imp.module | continue
+    for ci in env.header.moduleData[idx.toNat]!.constants do
+      if aud.size ≥ 200 then break
+      match ci with
+      | .thmInfo t =>
+        let some shown := shownName t.name | continue
+        let inst := instancesOf t.name closedThms
+        let nv ← if witnesses.isEmpty then pure (Json.mkObj [("result", "unwitnessed")]) else
+          try (((nonVacuity t.name t.levelParams t.type witnesses).run' : CoreM Json).toIO ctx { env := env }).map (·.1)
+          catch _ => pure (Json.mkObj [("result", "error")])
+        let witnessed := (nv.getObjValAs? String "result").toOption == some "witnessed"
+        if inst.isEmpty && !witnessed then continue
+        aud := aud.push <| Json.mkObj [("module", toJson imp.module.toString), ("name", toJson shown.toString),
+          ("nonvacuity", nv), ("instances", toJson inst)]
+      | _ => pure ()
+  return Json.mkObj [("module", toJson modName.toString), ("theorems", Json.arr thms), ("declared_axioms", Json.arr axs),
+    ("imported_audit", Json.arr aud)]
 
 -- The imports to print with: every LongTable.* module is replaced by its own imports, transitively, read from its
 -- .olean without loading it, so only core and Mathlib modules remain.

@@ -474,6 +474,7 @@ def check(code, toolchain=None, mathlib=None, imports=None, data=None):
         stmts = reports['statements']
         thms = [dict(t, statement=stmts.get(t['name'], '')) for t in report['theorems']]
         rec['theorems'] = thms
+        if report.get('imported_audit'): rec['imported_audit'] = report['imported_audit']
         rec['axioms'] = sorted({a for t in thms for a in t['axioms']})
         rec['sorry_found'] = any('sorryAx' in t['axioms'] for t in thms)
         for t in thms:
@@ -542,7 +543,18 @@ def parse_report(log, mode):
                      **({'imported_constants': [{'name': str(c['name'])[:200], 'module': str(c['module'])[:80]} for c in t['imported_constants'][:30]
                                                 if MODULE_RE.match(str(c.get('module', '')))]} if t.get('imported_constants') else {})} for t in j['theorems']][:200]
             if not all(NAME_RE.match(t['name']) for t in thms): return None
-            return {'theorems': thms, 'declared_axioms': [str(a)[:200] for a in j['declared_axioms']][:50]}
+            out = {'theorems': thms, 'declared_axioms': [str(a)[:200] for a in j['declared_axioms']][:50]}
+            # Site build 1225d (audit companions): theorems of directly imported posts that this file witnesses or
+            # applies to a concrete case (ReportImports.lean). Malformed entries are dropped, not a reason to fail.
+            aud = []
+            for a in (j.get('imported_audit') or [])[:200] if isinstance(j.get('imported_audit'), list) else []:
+                if not isinstance(a, dict) or not MODULE_RE.match(str(a.get('module', ''))) or not NAME_RE.match(str(a.get('name', ''))): continue
+                nv = nonvacuity_of(a.get('nonvacuity'))
+                inst = [str(x) for x in a.get('instances') or [] if isinstance(x, str) and NAME_RE.match(x)][:5] if isinstance(a.get('instances'), list) else []
+                if not inst and not (nv and nv['result'] == 'witnessed'): continue
+                aud.append({'module': str(a['module']), 'name': str(a['name'])[:300], **({'nonvacuity': nv} if nv else {}), 'instances': inst})
+            if aud: out['imported_audit'] = aud
+            return out
         except (KeyError, TypeError, AttributeError):
             return None
     return None
